@@ -32,13 +32,18 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * 还多了个「整个屏幕」下拉框，按钮变成「取消 / 开始」，类名和布局都跟 AOSP
  * 不一样——v1.0 只认 AOSP 的类名和按钮，所以在 ColorOS 上没命中，弹窗还在。
  *
- * v1.5（诊断版）：v1.4 的日志证明了关键事实——ColorOS 16 的授权 Activity
- * 根本不是 AOSP 那套：没有 onClick(DialogInterface, int) 方法
- *（NoSuchMethodException），也没有 ScreenShareOptionKt 类
- *（ClassNotFoundException），而且点完按钮后连 setResult 都没走过，
- * 说明按钮的回调在 ColorOS 上根本没走到授权那一步，只是把弹窗关了。
- * 所以 v1.5 不再猜方法名：先把 Activity、Dialog 和按钮回调的真实类名、
- * 方法名全部打到日志里，下次按日志里出现的名字直接调对的方法。
+ * v1.6：v1.5 的诊断日志破案了——
+ * ① Dialog 类是 com.android.systemui.statusbar.phone.AlertDialogWithDelegate，
+ * 就是 AOSP 的 delegate 弹窗；
+ * ② getButton(BUTTON_POSITIVE) 拿到的按钮文案是空的！它根本不是界面上那个
+ * 「开始」按钮，而是标准按钮栏里一个没用的空按钮，点了只会关弹窗、不授权，
+ * 而且它的回调是 AlertController$1（只发 dismiss 消息）。
+ * ③ Activity 的方法清单里既没有 onClick，也没有
+ * grantMediaProjectionPermission，只有一个 ColorOS 的 getMediaProjectionExImpl()
+ * 和一个 lambda——说明 ColorOS 改过授权流程，但 delegate 弹窗本身还是 AOSP 的。
+ * 真正的「开始」按钮是 delegate 自己在布局里的那个，按 AOSP delegate 的写法
+ * 是 dialog.findViewById(android.R.id.button1)。所以 v1.6 改成：先找 button1
+ * 的真按钮（只点带「开始」字样的），再也不点空按钮；空按钮直接跳过、走文案扫描。
  */
 public class MainHook implements IXposedHookLoadPackage {
 
@@ -145,7 +150,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!"com.android.systemui".equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + ": loaded in SystemUI v1.5");
+        XposedBridge.log(TAG + ": loaded in SystemUI v1.6");
 
         // 诊断：hook Activity.setResult，只记录屏授权 Activity 的结果码。
         // 下次日志里看到 -1 就是授权拿到了，0 就是授权没拿到。
@@ -415,21 +420,64 @@ public class MainHook implements IXposedHookLoadPackage {
         return false;
     }
 
-    /** 直接对一个 Dialog 点「开始」：先试 AlertDialog 正面按钮，再按文案扫。 */
+    /** 文案是不是「开始」类的肯定词。空文案一定不是。 */
+    private boolean isStartText(CharSequence t) {
+        if (t == null) {
+            return false;
+        }
+        String s = t.toString();
+        return s.contains("开始") || s.contains("立即") || s.contains("允许")
+                || s.toLowerCase().contains("start")
+                || s.toLowerCase().contains("allow");
+    }
+
+    /** 直接对一个 Dialog 点「开始」：先找 delegate 的真按钮，再试标准正面按钮
+     *（只点带字的，空按钮点了只关弹窗不授权），最后按文案扫。 */
     private boolean tryClickDialog(Dialog dialog) {
         // v1.5：先记下 Dialog 和按钮回调的真实身份，再点
         logDialogInfo(dialog);
         try {
+            // ① delegate 的真开始按钮：dialog.findViewById(button1)，
+            // 就是 delegate 自己在布局里找的那个「开始」。
+            try {
+                View start = dialog.findViewById(android.R.id.button1);
+                if (start instanceof TextView) {
+                    CharSequence t = ((TextView) start).getText();
+                    XposedBridge.log(TAG + ": button1 view="
+                            + start.getClass().getName() + " text=" + t);
+                    if (isStartText(t) && start.isClickable()) {
+                        XposedBridge.log(TAG
+                                + ": click delegate start button");
+                        start.performClick();
+                        XposedBridge.log(TAG
+                                + ": auto-allowed Honor of Kings");
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            // ② AlertDialog 标准正面按钮——只点带「开始」字样的；空按钮是摆设，
+            // 点了只关弹窗、不授权，之前所有版本就是栽在这里。
             if (dialog instanceof AlertDialog) {
                 Button btn = ((AlertDialog) dialog)
                         .getButton(DialogInterface.BUTTON_POSITIVE);
                 if (btn != null) {
-                    XposedBridge.log(TAG + ": click dialog positive button");
-                    btn.performClick();
-                    XposedBridge.log(TAG + ": auto-allowed Honor of Kings");
-                    return true;
+                    CharSequence t = btn.getText();
+                    XposedBridge.log(TAG + ": alert positive button text="
+                            + t);
+                    if (isStartText(t)) {
+                        XposedBridge.log(TAG
+                                + ": click dialog positive button");
+                        btn.performClick();
+                        XposedBridge.log(TAG
+                                + ": auto-allowed Honor of Kings");
+                        return true;
+                    }
+                    XposedBridge.log(TAG
+                            + ": alert positive button empty, skip");
                 }
             }
+            // ③ 按文案扫
             if (dialog.getWindow() != null) {
                 View target = findStartView(dialog.getWindow().getDecorView());
                 if (target != null) {
@@ -503,38 +551,16 @@ public class MainHook implements IXposedHookLoadPackage {
                 checkRememberBox(root);
             }
 
-            // 2. 拿 mDialog 点它的正面按钮（AOSP 原版走这条路）
+            // 2. 拿 mDialog 走 tryClickDialog：先找 delegate 的真开始按钮，
+            // 绝不点空的标准正面按钮（空按钮点了只关弹窗、不授权）。
             Object dialog = null;
             try {
                 dialog = XposedHelpers.getObjectField(activity, "mDialog");
             } catch (Throwable ignored) {
             }
-            if (dialog != null) {
-                try {
-                    Method getButton = dialog.getClass().getMethod(
-                            "getButton", int.class);
-                    Object btn = getButton.invoke(dialog,
-                            DialogInterface.BUTTON_POSITIVE);
-                    if (btn instanceof Button) {
-                        XposedBridge.log(TAG + ": click positive button");
-                        ((Button) btn).performClick();
-                        onClicked(activity);
-                        return true;
-                    }
-                } catch (Throwable ignored) {
-                }
-                try {
-                    Method onClick = activity.getClass().getMethod(
-                            "onClick", DialogInterface.class, int.class);
-                    if (dialog instanceof DialogInterface) {
-                        XposedBridge.log(TAG + ": invoke onClick POSITIVE");
-                        onClick.invoke(activity, dialog,
-                                DialogInterface.BUTTON_POSITIVE);
-                        onClicked(activity);
-                        return true;
-                    }
-                } catch (Throwable ignored) {
-                }
+            if (dialog instanceof Dialog && tryClickDialog((Dialog) dialog)) {
+                onClicked(activity);
+                return true;
             }
 
             // 3. 兜底：扫整个窗口，找文案含「开始 / 立即 / 允许」的可点控件。
