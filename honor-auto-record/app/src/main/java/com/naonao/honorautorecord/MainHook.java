@@ -32,14 +32,16 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * 还多了个「整个屏幕」下拉框，按钮变成「取消 / 开始」，类名和布局都跟 AOSP
  * 不一样——v1.0 只认 AOSP 的类名和按钮，所以在 ColorOS 上没命中，弹窗还在。
  *
- * v1.3：日志证明了两点——① 实际类名是
- * com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity
- *（新包名，v1.0 的候选类名写错了包）；② 13:43:20 同一秒内「发现弹窗→点正面按钮
- * →已允许」都跑完了，说明 onCreate 里那下其实点上了，但弹窗还是闪了一下。
- * 原因是 ColorOS 的弹窗不是在 onCreate 里建好的，onCreate 那下没点着，真正
- * 点上的是后面循环那下——那时弹窗已经画出来了。所以 v1.3 再加一个卡点：
- * hook 所有 Dialog.show()，弹窗 show 的瞬间、还没画第一帧就直接点「开始」，
- * 不依赖 Activity 什么时候建弹窗；原来的 onCreate 立刻点 + 循环兜底都留着。
+ * v1.4：用户证实 v1.1 也没录上——之前「有效果」只是弹窗自动消失了，
+ * 录像从头到尾就没触发过。v1.3 日志也证明：dialog.show 那下确实点到了
+ * 正面按钮（"click dialog positive button"），但还是没录上。结论：点按钮
+ * 这条路在 ColorOS 上只是把弹窗关了，并没有真正授权——按钮的回调在
+ * ColorOS 的 delegate 弹窗上没有走到 grant 那一步。所以 v1.4 绕开按钮，
+ * 直接调 Activity 自己的授权方法：onClick(dialog, BUTTON_POSITIVE)（就是
+ * 标准正面按钮内部调的那个方法，不用任何模式常量），再不行调
+ * grantMediaProjectionPermission(mode)（模式值从 ScreenShareOptionKt 反射
+ * 取）。另外加了 setResult 的 hook：下次日志里能直接看到授权结果是
+ * RESULT_OK 还是 RESULT_CANCELED，就能断定是授权没拿到还是游戏那边的问题。
  */
 public class MainHook implements IXposedHookLoadPackage {
 
@@ -62,13 +64,55 @@ public class MainHook implements IXposedHookLoadPackage {
             "com.oplusos.systemui.media.MediaProjectionPermissionActivity"
     };
 
+    // 最近一次见到的录屏授权 Activity（onCreate 开始时就记下来，供
+    // Dialog.show 的卡点直接调授权用——dialog 拿的是 application context，
+    // 从 dialog 上反查不到 Activity）
+    private static Activity sPermissionActivity = null;
+
+    // 最近一次授权 Activity 的 setResult 结果码（-1=RESULT_OK 已授权，0=CANCELED）
+    private static int sLastSetResult = Integer.MIN_VALUE;
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         // 只进 SystemUI，不进王者本身，不碰其他应用
         if (!"com.android.systemui".equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + ": loaded in SystemUI v1.3");
+        XposedBridge.log(TAG + ": loaded in SystemUI v1.4");
+
+        // 诊断：hook Activity.setResult，只记录屏授权 Activity 的结果码。
+        // 下次日志里看到 -1 就是授权拿到了，0 就是授权没拿到。
+        XC_MethodHook setResultHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    Activity activity = (Activity) param.thisObject;
+                    if (!activity.getClass().getName().toLowerCase()
+                            .contains("mediaprojection")) {
+                        return;
+                    }
+                    int code = (Integer) param.args[0];
+                    Intent data = param.args.length > 1
+                            ? (Intent) param.args[1] : null;
+                    boolean hasProjection = data != null
+                            && data.hasExtra(
+                            "android.media.projection.extra.MEDIA_PROJECTION");
+                    sLastSetResult = code;
+                    XposedBridge.log(TAG + ": setResult code=" + code
+                            + " hasProjection=" + hasProjection);
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + ": setResult hook failed " + t);
+                }
+            }
+        };
+        try {
+            XposedHelpers.findAndHookMethod(Activity.class, "setResult",
+                    int.class, Intent.class, setResultHook);
+            XposedHelpers.findAndHookMethod(Activity.class, "setResult",
+                    int.class, setResultHook);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook setResult failed " + t);
+        }
 
         // 0) 最早的卡点：任何 Dialog.show() 的瞬间就检查文案。弹窗 show 之后、
         //    第一帧画出来之前还有一个空档，在这里点「开始」就不会闪。
@@ -90,7 +134,14 @@ public class MainHook implements IXposedHookLoadPackage {
                                         || text.contains("投放"))) {
                                     XposedBridge.log(TAG
                                             + ": dialog.show matched, clicking now");
-                                    tryClickDialog(dialog);
+                                    // 先绕开按钮直接授权，不行再点按钮
+                                    Activity target = sPermissionActivity;
+                                    if (target != null
+                                            && !tryDirectGrant(target)) {
+                                        tryClickDialog(dialog);
+                                    } else if (target == null) {
+                                        tryClickDialog(dialog);
+                                    }
                                 }
                             } catch (Throwable t) {
                                 XposedBridge.log(TAG + ": dialog.show hook failed "
@@ -106,6 +157,16 @@ public class MainHook implements IXposedHookLoadPackage {
         //    ColorOS 改了类名也能命中；普通 Activity 文案里没有「王者荣耀+录制」，
         //    扫一下就走，不影响性能。
         XC_MethodHook activityHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                // onCreate 一开始就把 Activity 记下来，供 Dialog.show 卡点用
+                Activity activity = (Activity) param.thisObject;
+                if (activity.getClass().getName().toLowerCase()
+                        .contains("mediaprojection")) {
+                    sPermissionActivity = activity;
+                }
+            }
+
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 Activity activity = (Activity) param.thisObject;
@@ -194,6 +255,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 return;
             }
         }
+        // v1.4：先绕开按钮直接授权——调 Activity 自己的授权方法，不依赖
+        // 按钮的回调接线。成功就不用再点按钮、不用进循环。
+        if (tryDirectGrant(activity)) {
+            XposedBridge.log(TAG + ": direct grant ok");
+            return;
+        }
         // v1.2：先立刻试一次——这时还在 onCreate 之后、onResume 之前，窗口还没
         // 画第一帧，点掉就等于弹窗从没出现过。点不上再进循环兜底。
         if (tryAutoAllow(activity)) {
@@ -211,6 +278,10 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (activity.isFinishing() || activity.isDestroyed()) {
                     return;
                 }
+                if (tryDirectGrant(activity)) {
+                    XposedBridge.log(TAG + ": loop direct grant ok");
+                    return;
+                }
                 if (tryAutoAllow(activity)) {
                     XposedBridge.log(TAG + ": loop click ok");
                     return;
@@ -223,6 +294,56 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         };
         h.postDelayed(loop, 200);
+    }
+
+    /**
+     * 绕开按钮，直接调 Activity 自己的授权方法。返回 true 表示方法调通了
+     * （不代表授权一定成功——成没成看 setResult hook 记下的结果码）。
+     * 两条路：① onClick(dialog, BUTTON_POSITIVE)，就是标准正面按钮内部调的
+     * 方法，不用任何模式常量；② grantMediaProjectionPermission(mode)，模式值
+     * 从 ScreenShareOptionKt 反射取，取不到就跳过这条。
+     */
+    private boolean tryDirectGrant(Activity activity) {
+        if (activity.isFinishing() || activity.isDestroyed()) {
+            return true;
+        }
+        // ① onClick(dialog, BUTTON_POSITIVE)
+        try {
+            Object dialog = null;
+            try {
+                dialog = XposedHelpers.getObjectField(activity, "mDialog");
+            } catch (Throwable ignored) {
+            }
+            Method onClick = activity.getClass().getMethod("onClick",
+                    DialogInterface.class, int.class);
+            XposedBridge.log(TAG + ": invoke activity.onClick POSITIVE");
+            onClick.invoke(activity,
+                    dialog instanceof DialogInterface
+                            ? (DialogInterface) dialog : null,
+                    DialogInterface.BUTTON_POSITIVE);
+            XposedBridge.log(TAG + ": direct grant via onClick invoked");
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": direct grant via onClick failed " + t);
+        }
+        // ② grantMediaProjectionPermission(mode)
+        try {
+            Class<?> kt = XposedHelpers.findClass(
+                    "com.android.systemui.mediaprojection.permission"
+                            + ".ScreenShareOptionKt",
+                    activity.getClass().getClassLoader());
+            int mode = kt.getField("ENTIRE_SCREEN").getInt(null);
+            XposedBridge.log(TAG
+                    + ": invoke grantMediaProjectionPermission(" + mode + ")");
+            XposedHelpers.callMethod(activity,
+                    "grantMediaProjectionPermission", mode);
+            XposedBridge.log(TAG + ": direct grant via grant method invoked");
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": direct grant via grant method failed "
+                    + t);
+        }
+        return false;
     }
 
     /** 直接对一个 Dialog 点「开始」：先试 AlertDialog 正面按钮，再按文案扫。 */
