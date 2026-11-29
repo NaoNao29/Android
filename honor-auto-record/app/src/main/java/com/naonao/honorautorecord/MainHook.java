@@ -2,6 +2,7 @@ package com.naonao.honorautorecord;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.os.Bundle;
@@ -11,7 +12,10 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.TextView;
+import android.widget.Toast;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -21,21 +25,19 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * 王者荣耀「王者时刻」开局自动允许录屏。
+ * 王者荣耀「王者时刻」开局自动允许录屏 v1.1。
  *
- * 弹窗本身不是王者出的，是 Android 系统的 MediaProjection 授权弹窗：
- * 「投射/录制时显示敏感信息，将开始截取您的屏幕上显示的所有内容。」
- * 王者每次开局要录制，都会调 MediaProjectionManager.createScreenCaptureIntent()，
- * 系统就弹出 com.android.systemui.media.MediaProjectionPermissionActivity。
- * AOSP 源码里这个 Activity 就是一个 AlertDialog，正面按钮是
- * R.string.media_projection_action_text（中文「立即开始」），点它才会
- * setResult(RESULT_OK) 并把 MediaProjection token 交回王者。
- * 所以 hook 点不在王者，而在 SystemUI，只对王者生效。
+ * 弹窗本身不是王者出的，是 Android 系统的 MediaProjection 授权弹窗。
+ * AOSP 原版长这样：「投射/录制时显示敏感信息……」+「立即开始」按钮。
+ * ColorOS 16（一加 15）把它改了：标题变成「要开始使用王者荣耀录制或投放吗？」
+ * 还多了个「整个屏幕」下拉框，按钮变成「取消 / 开始」，类名和布局都跟 AOSP
+ * 不一样——v1.0 只认 AOSP 的类名和按钮，所以在 ColorOS 上没命中，弹窗还在。
  *
- * 做法：SystemUI 里这个 Activity onCreate 之后，确认调用方是王者，
- * 先把对话框里的「不再询问 / 记住选择」复选框勾上（有的话），再自动点
- * 正面按钮。之后系统记住了永久授权，弹窗就不再出现；即使没记住，
- * 每局也会自动点掉，不用手动点。
+ * v1.1 改法：不再只认类名，SystemUI 里任何 Activity 弹出来，只要窗口文案
+ * 同时出现「王者荣耀」+「录制/投放」，就认作目标；再确认调用方是王者
+ * （getCallingPackage / mPackageName / intent extra / 窗口文案四路，任一路
+ * 对上就行），然后每 250ms 扫一次窗口、持续 5 秒，找到「开始」就点掉，
+ * 顺手把「不再询问」复选框勾上。点成功弹一个短 Toast 确认，其他应用不动。
  */
 public class MainHook implements IXposedHookLoadPackage {
 
@@ -48,7 +50,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String EXTRA_REUSING =
             "android.media.projection.extra.PACKAGE_REUSING_GRANTED_CONSENT";
 
-    // 各版本 / 各厂商可能用的类名，逐个试，哪个存在 hook 哪个
+    // 各版本 / 各厂商可能用的类名，逐个试，哪个存在 hook 哪个（双保险）
     private static final String[] CANDIDATES = {
             "com.android.systemui.media.MediaProjectionPermissionActivity",
             "com.android.systemui.screenrecord.MediaProjectionPermissionActivity",
@@ -62,10 +64,32 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!"com.android.systemui".equals(lpparam.packageName)) {
             return;
         }
+        XposedBridge.log(TAG + ": loaded in SystemUI v1.1");
 
+        // 1) 兜底：hook 所有 Activity 的 onCreate / onResume，不认类名、只认文案。
+        //    ColorOS 改了类名也能命中；普通 Activity 文案里没有「王者荣耀+录制」，
+        //    扫一下就走，不影响性能。
+        XC_MethodHook activityHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                Activity activity = (Activity) param.thisObject;
+                checkActivity(activity);
+            }
+        };
+        try {
+            XposedHelpers.findAndHookMethod(Activity.class, "onCreate",
+                    Bundle.class, activityHook);
+            XposedHelpers.findAndHookMethod(Activity.class, "onResume",
+                    activityHook);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook Activity failed " + t);
+        }
+
+        // 2) 已知类名也显式 hook，双保险
         for (String className : CANDIDATES) {
             try {
-                Class<?> clazz = XposedHelpers.findClassIfExists(className, lpparam.classLoader);
+                Class<?> clazz = XposedHelpers.findClassIfExists(className,
+                        lpparam.classLoader);
                 if (clazz == null) {
                     continue;
                 }
@@ -84,19 +108,78 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
+    /** 通用入口：onCreate / onResume 后都跑一次，文案命中才启动自动点循环。 */
+    private void checkActivity(Activity activity) {
+        try {
+            String className = activity.getClass().getName();
+            // 类名含 MediaProjection：直接认（再由调用方校验把关）
+            if (className.toLowerCase().contains("mediaprojection")) {
+                onPermissionActivityCreated(activity);
+                return;
+            }
+            // 类名不认：等窗口出来后看文案——同时出现「王者荣耀」+「录制/投放」才认。
+            // Dialog 刚弹出来文案可能还没 layout，400ms 后再看一次。
+            Handler h = new Handler(Looper.getMainLooper());
+            h.postDelayed(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) {
+                    return;
+                }
+                String text = collectText(activity.getWindow().getDecorView());
+                if (text.contains("王者荣耀")
+                        && (text.contains("录制") || text.contains("投放"))) {
+                    XposedBridge.log(TAG + ": matched by text in " + className);
+                    onPermissionActivityCreated(activity);
+                }
+            }, 400);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": checkActivity failed " + t);
+        }
+    }
+
     private void onPermissionActivityCreated(Activity activity) {
-        String caller = getCallingPkg(activity);
-        XposedBridge.log(TAG + ": MediaProjection dialog, caller=" + caller);
-        // 只能确认是王者才自动允许，其他应用一律不动
-        if (!TARGET_PKG.equals(caller)) {
+        // 同一个 Activity 只启动一次循环，避免 onCreate + onResume 重复叠加
+        Object started = XposedHelpers.getAdditionalInstanceField(activity,
+                "honorAutoLoopStarted");
+        if (Boolean.TRUE.equals(started)) {
             return;
         }
-        // 对话框是 onCreate 里建的，刚建好按钮可能还没 layout，
-        // 200 / 600 / 1200ms 各试一次，点上一次就停
-        Handler h = new Handler(Looper.getMainLooper());
-        for (int delay : new int[]{200, 600, 1200}) {
-            h.postDelayed(() -> tryAutoAllow(activity), delay);
+        XposedHelpers.setAdditionalInstanceField(activity,
+                "honorAutoLoopStarted", Boolean.TRUE);
+
+        String caller = getCallingPkg(activity);
+        XposedBridge.log(TAG + ": projection dialog, caller=" + caller
+                + " class=" + activity.getClass().getName());
+        // 调用方校验：四路任一对上王者就放行；调用方明确是别的 app、且窗口里
+        // 也没有「王者荣耀」字样，才跳过——防止误点其他应用的录屏授权。
+        if (!TARGET_PKG.equals(caller)) {
+            String text = collectText(activity.getWindow().getDecorView());
+            if (!text.contains("王者荣耀")) {
+                XposedBridge.log(TAG + ": not Honor of Kings, skip");
+                return;
+            }
         }
+        // 每 250ms 试一次、持续 5 秒：对话框可能是 onResume 后才建出来，
+        // 按钮也可能晚于 Activity 出现，循环扫才稳。点上一次就停。
+        Handler h = new Handler(Looper.getMainLooper());
+        Runnable loop = new Runnable() {
+            int left = 20;
+
+            @Override
+            public void run() {
+                if (activity.isFinishing() || activity.isDestroyed()) {
+                    return;
+                }
+                if (tryAutoAllow(activity)) {
+                    return;
+                }
+                if (--left > 0) {
+                    h.postDelayed(this, 250);
+                } else {
+                    XposedBridge.log(TAG + ": give up after 5s");
+                }
+            }
+        };
+        h.postDelayed(loop, 200);
     }
 
     private String getCallingPkg(Activity activity) {
@@ -127,23 +210,43 @@ public class MainHook implements IXposedHookLoadPackage {
         return null;
     }
 
+    /** 试一次自动允许：勾复选框 + 点「开始」。返回 true 表示点上了。 */
     private boolean tryAutoAllow(Activity activity) {
         if (activity.isFinishing() || activity.isDestroyed()) {
             return true;
         }
         try {
-            // 1. 先勾「不再询问 / 记住选择」，有这个框才勾，没有就跳过
-            View decor = activity.getWindow().getDecorView();
-            checkRememberBox(decor);
+            // 收集所有根视图：Activity 窗口 + Activity 里藏着的 Dialog（如 mDialog）
+            java.util.List<View> roots = new java.util.ArrayList<>();
+            try {
+                roots.add(activity.getWindow().getDecorView());
+            } catch (Throwable ignored) {
+            }
+            for (Field f : activity.getClass().getDeclaredFields()) {
+                try {
+                    if (Dialog.class.isAssignableFrom(f.getType())) {
+                        f.setAccessible(true);
+                        Dialog d = (Dialog) f.get(activity);
+                        if (d != null && d.getWindow() != null) {
+                            roots.add(d.getWindow().getDecorView());
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
 
-            // 2. 拿 mDialog（AOSP 源码里的字段名），点它的正面按钮
+            // 1. 先勾「不再询问 / 记住选择」，有这个框才勾，没有就跳过
+            for (View root : roots) {
+                checkRememberBox(root);
+            }
+
+            // 2. 拿 mDialog 点它的正面按钮（AOSP 原版走这条路）
             Object dialog = null;
             try {
                 dialog = XposedHelpers.getObjectField(activity, "mDialog");
             } catch (Throwable ignored) {
             }
             if (dialog != null) {
-                // 2a. AlertDialog.getButton(BUTTON_POSITIVE).performClick()
                 try {
                     Method getButton = dialog.getClass().getMethod(
                             "getButton", int.class);
@@ -152,12 +255,11 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (btn instanceof Button) {
                         XposedBridge.log(TAG + ": click positive button");
                         ((Button) btn).performClick();
+                        onClicked(activity);
                         return true;
                     }
                 } catch (Throwable ignored) {
                 }
-                // 2b. 直接调 Activity 自身的 onClick(dialog, BUTTON_POSITIVE)，
-                //     AOSP 里这就是点「立即开始」走的路：setResult(RESULT_OK)+finish()
                 try {
                     Method onClick = activity.getClass().getMethod(
                             "onClick", DialogInterface.class, int.class);
@@ -165,23 +267,63 @@ public class MainHook implements IXposedHookLoadPackage {
                         XposedBridge.log(TAG + ": invoke onClick POSITIVE");
                         onClick.invoke(activity, dialog,
                                 DialogInterface.BUTTON_POSITIVE);
+                        onClicked(activity);
                         return true;
                     }
                 } catch (Throwable ignored) {
                 }
             }
 
-            // 3. 兜底：扫整个窗口，找文案含「开始 / 立即 / 允许」的按钮点掉
-            Button btn = findStartButton(decor);
-            if (btn != null) {
-                XposedBridge.log(TAG + ": click button by text: " + btn.getText());
-                btn.performClick();
-                return true;
+            // 3. 兜底：扫整个窗口，找文案含「开始 / 立即 / 允许」的可点控件。
+            //    ColorOS 的「开始」是自定义按钮，不走 AlertDialog 的正面按钮，
+            //    所以按文案找；「取消」不含这些词，不会误点。
+            for (View root : roots) {
+                View target = findStartView(root);
+                if (target != null) {
+                    XposedBridge.log(TAG + ": click view by text");
+                    target.performClick();
+                    onClicked(activity);
+                    return true;
+                }
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": autoAllow failed " + t);
         }
         return false;
+    }
+
+    /** 点成功后弹个短 Toast，让用户确认模块确实生效了。 */
+    private void onClicked(Activity activity) {
+        try {
+            Toast.makeText(activity, "HonorAutoRecord：已自动开始",
+                    Toast.LENGTH_SHORT).show();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 把一棵视图树里所有 TextView / Button 的文案拼起来，用于认文案。 */
+    private String collectText(View view) {
+        StringBuilder sb = new StringBuilder();
+        collectTextInto(view, sb);
+        return sb.toString();
+    }
+
+    private void collectTextInto(View view, StringBuilder sb) {
+        if (view == null) {
+            return;
+        }
+        if (view instanceof TextView) {
+            CharSequence t = ((TextView) view).getText();
+            if (t != null) {
+                sb.append(t);
+            }
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) view;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                collectTextInto(g.getChildAt(i), sb);
+            }
+        }
     }
 
     private void checkRememberBox(View view) {
@@ -204,26 +346,38 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    private Button findStartButton(View view) {
+    /** 找文案含「开始 / 立即 / 允许」的可点视图（Button、TextView 或其他可点控件）。 */
+    private View findStartView(View view) {
         if (view == null) {
             return null;
         }
-        if (view instanceof Button) {
-            CharSequence text = ((Button) view).getText();
+        if (view instanceof TextView) {
+            CharSequence text = ((TextView) view).getText();
             if (text != null) {
                 String s = text.toString();
+                if ((s.contains("开始") || s.contains("立即")
+                        || s.contains("允许") || s.contains("Start")
+                        || s.contains("Allow"))
+                        && view.isClickable()) {
+                    return view;
+                }
+            }
+        } else if (view.isClickable()) {
+            // 有些自定义按钮不是 TextView：看它的 contentDescription
+            CharSequence desc = view.getContentDescription();
+            if (desc != null) {
+                String s = desc.toString();
                 if (s.contains("开始") || s.contains("立即")
                         || s.contains("允许") || s.contains("Start")
                         || s.contains("Allow")) {
-                    return (Button) view;
+                    return view;
                 }
             }
-            return null;
         }
         if (view instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) view;
             for (int i = 0; i < g.getChildCount(); i++) {
-                Button found = findStartButton(g.getChildAt(i));
+                View found = findStartView(g.getChildAt(i));
                 if (found != null) {
                     return found;
                 }
