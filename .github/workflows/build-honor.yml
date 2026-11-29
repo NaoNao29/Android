@@ -23,8 +23,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # ubuntu-latest 自带 Android SDK（$ANDROID_HOME），不用再装；
+      # 之前 android-actions/setup-android@v3 在 sdkmanager --licenses 上失败
+      - name: Check preinstalled Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/build-tools" || true
+          ls "$ANDROID_HOME/platforms" || true
 
       - name: Install Gradle 8.7
         run: |
