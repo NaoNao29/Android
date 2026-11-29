@@ -32,15 +32,14 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * 还多了个「整个屏幕」下拉框，按钮变成「取消 / 开始」，类名和布局都跟 AOSP
  * 不一样——v1.0 只认 AOSP 的类名和按钮，所以在 ColorOS 上没命中，弹窗还在。
  *
- * v1.2：弹窗在 onCreate 里立刻点掉——afterHookedMethod 跑的时候窗口还没
- * 画第一帧（第一帧要等 onResume 之后），这时直接调 onClick / 点「开始」，
- * Activity 还没画出来就 finish 了，用户眼里就是「完全没弹过」。之前 v1.1
- * 第一次尝试在 200ms，是 Activity 已经画出来之后，所以会闪一下。
- * 另外去掉了点成功后的 Toast——用户要的就是开局什么都不弹。
- * 真正的「系统记住永久授权」AOSP 里其实有：MediaProjectionPermissionActivity
- * onCreate 开头查 hasProjectionPermission，有就直接放行、不弹框；但 ColorOS
- * 上这条路对王者没生效（每局都弹），要硬改就得 hook system_server，搞错会
- * 导致系统崩溃/不开机，所以先不走那条路，用「画出来之前点掉」达到同样效果。
+ * v1.3：日志证明了两点——① 实际类名是
+ * com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity
+ *（新包名，v1.0 的候选类名写错了包）；② 13:43:20 同一秒内「发现弹窗→点正面按钮
+ * →已允许」都跑完了，说明 onCreate 里那下其实点上了，但弹窗还是闪了一下。
+ * 原因是 ColorOS 的弹窗不是在 onCreate 里建好的，onCreate 那下没点着，真正
+ * 点上的是后面循环那下——那时弹窗已经画出来了。所以 v1.3 再加一个卡点：
+ * hook 所有 Dialog.show()，弹窗 show 的瞬间、还没画第一帧就直接点「开始」，
+ * 不依赖 Activity 什么时候建弹窗；原来的 onCreate 立刻点 + 循环兜底都留着。
  */
 public class MainHook implements IXposedHookLoadPackage {
 
@@ -53,8 +52,10 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String EXTRA_REUSING =
             "android.media.projection.extra.PACKAGE_REUSING_GRANTED_CONSENT";
 
-    // 各版本 / 各厂商可能用的类名，逐个试，哪个存在 hook 哪个（双保险）
+    // 各版本 / 各厂商可能用的类名，逐个试，哪个存在 hook 哪个（双保险）。
+    // 日志已证实 ColorOS 16 上的实际类名是第三个（新包名）。
     private static final String[] CANDIDATES = {
+            "com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity",
             "com.android.systemui.media.MediaProjectionPermissionActivity",
             "com.android.systemui.screenrecord.MediaProjectionPermissionActivity",
             "com.oplus.systemui.media.MediaProjectionPermissionActivity",
@@ -67,7 +68,39 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!"com.android.systemui".equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + ": loaded in SystemUI v1.1");
+        XposedBridge.log(TAG + ": loaded in SystemUI v1.3");
+
+        // 0) 最早的卡点：任何 Dialog.show() 的瞬间就检查文案。弹窗 show 之后、
+        //    第一帧画出来之前还有一个空档，在这里点「开始」就不会闪。
+        //    只认文案同时含「王者荣耀」+「录制/投放」的弹窗，别的弹窗不动。
+        try {
+            XposedHelpers.findAndHookMethod(Dialog.class, "show",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            Dialog dialog = (Dialog) param.thisObject;
+                            try {
+                                if (dialog.getWindow() == null) {
+                                    return;
+                                }
+                                String text = collectText(
+                                        dialog.getWindow().getDecorView());
+                                if (text.contains("王者荣耀")
+                                        && (text.contains("录制")
+                                        || text.contains("投放"))) {
+                                    XposedBridge.log(TAG
+                                            + ": dialog.show matched, clicking now");
+                                    tryClickDialog(dialog);
+                                }
+                            } catch (Throwable t) {
+                                XposedBridge.log(TAG + ": dialog.show hook failed "
+                                        + t);
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook Dialog.show failed " + t);
+        }
 
         // 1) 兜底：hook 所有 Activity 的 onCreate / onResume，不认类名、只认文案。
         //    ColorOS 改了类名也能命中；普通 Activity 文案里没有「王者荣耀+录制」，
@@ -164,6 +197,7 @@ public class MainHook implements IXposedHookLoadPackage {
         // v1.2：先立刻试一次——这时还在 onCreate 之后、onResume 之前，窗口还没
         // 画第一帧，点掉就等于弹窗从没出现过。点不上再进循环兜底。
         if (tryAutoAllow(activity)) {
+            XposedBridge.log(TAG + ": immediate click ok");
             return;
         }
         // 每 250ms 试一次、持续 5 秒：对话框可能是 onResume 后才建出来，
@@ -178,6 +212,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     return;
                 }
                 if (tryAutoAllow(activity)) {
+                    XposedBridge.log(TAG + ": loop click ok");
                     return;
                 }
                 if (--left > 0) {
@@ -188,6 +223,34 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         };
         h.postDelayed(loop, 200);
+    }
+
+    /** 直接对一个 Dialog 点「开始」：先试 AlertDialog 正面按钮，再按文案扫。 */
+    private boolean tryClickDialog(Dialog dialog) {
+        try {
+            if (dialog instanceof AlertDialog) {
+                Button btn = ((AlertDialog) dialog)
+                        .getButton(DialogInterface.BUTTON_POSITIVE);
+                if (btn != null) {
+                    XposedBridge.log(TAG + ": click dialog positive button");
+                    btn.performClick();
+                    XposedBridge.log(TAG + ": auto-allowed Honor of Kings");
+                    return true;
+                }
+            }
+            if (dialog.getWindow() != null) {
+                View target = findStartView(dialog.getWindow().getDecorView());
+                if (target != null) {
+                    XposedBridge.log(TAG + ": click dialog view by text");
+                    target.performClick();
+                    XposedBridge.log(TAG + ": auto-allowed Honor of Kings");
+                    return true;
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": tryClickDialog failed " + t);
+        }
+        return false;
     }
 
     private String getCallingPkg(Activity activity) {
