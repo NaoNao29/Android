@@ -13,7 +13,6 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -33,11 +32,15 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * 还多了个「整个屏幕」下拉框，按钮变成「取消 / 开始」，类名和布局都跟 AOSP
  * 不一样——v1.0 只认 AOSP 的类名和按钮，所以在 ColorOS 上没命中，弹窗还在。
  *
- * v1.1 改法：不再只认类名，SystemUI 里任何 Activity 弹出来，只要窗口文案
- * 同时出现「王者荣耀」+「录制/投放」，就认作目标；再确认调用方是王者
- * （getCallingPackage / mPackageName / intent extra / 窗口文案四路，任一路
- * 对上就行），然后每 250ms 扫一次窗口、持续 5 秒，找到「开始」就点掉，
- * 顺手把「不再询问」复选框勾上。点成功弹一个短 Toast 确认，其他应用不动。
+ * v1.2：弹窗在 onCreate 里立刻点掉——afterHookedMethod 跑的时候窗口还没
+ * 画第一帧（第一帧要等 onResume 之后），这时直接调 onClick / 点「开始」，
+ * Activity 还没画出来就 finish 了，用户眼里就是「完全没弹过」。之前 v1.1
+ * 第一次尝试在 200ms，是 Activity 已经画出来之后，所以会闪一下。
+ * 另外去掉了点成功后的 Toast——用户要的就是开局什么都不弹。
+ * 真正的「系统记住永久授权」AOSP 里其实有：MediaProjectionPermissionActivity
+ * onCreate 开头查 hasProjectionPermission，有就直接放行、不弹框；但 ColorOS
+ * 上这条路对王者没生效（每局都弹），要硬改就得 hook system_server，搞错会
+ * 导致系统崩溃/不开机，所以先不走那条路，用「画出来之前点掉」达到同样效果。
  */
 public class MainHook implements IXposedHookLoadPackage {
 
@@ -157,6 +160,11 @@ public class MainHook implements IXposedHookLoadPackage {
                 XposedBridge.log(TAG + ": not Honor of Kings, skip");
                 return;
             }
+        }
+        // v1.2：先立刻试一次——这时还在 onCreate 之后、onResume 之前，窗口还没
+        // 画第一帧，点掉就等于弹窗从没出现过。点不上再进循环兜底。
+        if (tryAutoAllow(activity)) {
+            return;
         }
         // 每 250ms 试一次、持续 5 秒：对话框可能是 onResume 后才建出来，
         // 按钮也可能晚于 Activity 出现，循环扫才稳。点上一次就停。
@@ -292,13 +300,9 @@ public class MainHook implements IXposedHookLoadPackage {
         return false;
     }
 
-    /** 点成功后弹个短 Toast，让用户确认模块确实生效了。 */
+    /** 点成功后只记日志，不弹 Toast——用户要的就是开局什么都不弹。 */
     private void onClicked(Activity activity) {
-        try {
-            Toast.makeText(activity, "HonorAutoRecord：已自动开始",
-                    Toast.LENGTH_SHORT).show();
-        } catch (Throwable ignored) {
-        }
+        XposedBridge.log(TAG + ": auto-allowed Honor of Kings");
     }
 
     /** 把一棵视图树里所有 TextView / Button 的文案拼起来，用于认文案。 */
