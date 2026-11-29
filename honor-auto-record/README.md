@@ -27,7 +27,17 @@ AOSP 源码里它就是一个 AlertDialog，正面按钮点下去才 setResult(R
   3. 兜底扫窗口找文案含「开始 / 立即 / 允许」的按钮点掉
 - ColorOS 16 的类名可能有 Oplus 变体，代码里四个候选类名都试了
 
-## v1.2（弹窗完全不出现）
+## v1.3（在弹窗画出来之前点掉）
+
+v1.2 还是会闪一下。日志证明了原因：实际类名是
+`com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity`
+（新包名），13:43:20 同一秒内「发现弹窗→点正面按钮→已允许」都跑完了，
+但 ColorOS 的弹窗不是在 onCreate 里建好的，onCreate 那下没点着，真正点上
+的是后面循环那下——那时弹窗已经画出来了。v1.3 再加一个卡点：hook 所有
+`Dialog.show()`，弹窗 show 的瞬间、还没画第一帧就直接点「开始」；原来的
+onCreate 立刻点 + 循环兜底都留着。日志里还加了区分：`immediate click ok`
+是 onCreate 那下点上的，`loop click ok` 是循环点上的，`dialog.show matched`
+是新卡点点上的。
 
 v1.1 能自动点掉，但弹窗还是会先闪一下。v1.2 改成在 onCreate 之后、
 onResume 之前立刻点——窗口还没画第一帧就 finish 了，用户眼里就是
