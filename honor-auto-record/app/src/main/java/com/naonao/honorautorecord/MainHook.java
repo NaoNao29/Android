@@ -32,16 +32,13 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * 还多了个「整个屏幕」下拉框，按钮变成「取消 / 开始」，类名和布局都跟 AOSP
  * 不一样——v1.0 只认 AOSP 的类名和按钮，所以在 ColorOS 上没命中，弹窗还在。
  *
- * v1.4：用户证实 v1.1 也没录上——之前「有效果」只是弹窗自动消失了，
- * 录像从头到尾就没触发过。v1.3 日志也证明：dialog.show 那下确实点到了
- * 正面按钮（"click dialog positive button"），但还是没录上。结论：点按钮
- * 这条路在 ColorOS 上只是把弹窗关了，并没有真正授权——按钮的回调在
- * ColorOS 的 delegate 弹窗上没有走到 grant 那一步。所以 v1.4 绕开按钮，
- * 直接调 Activity 自己的授权方法：onClick(dialog, BUTTON_POSITIVE)（就是
- * 标准正面按钮内部调的那个方法，不用任何模式常量），再不行调
- * grantMediaProjectionPermission(mode)（模式值从 ScreenShareOptionKt 反射
- * 取）。另外加了 setResult 的 hook：下次日志里能直接看到授权结果是
- * RESULT_OK 还是 RESULT_CANCELED，就能断定是授权没拿到还是游戏那边的问题。
+ * v1.5（诊断版）：v1.4 的日志证明了关键事实——ColorOS 16 的授权 Activity
+ * 根本不是 AOSP 那套：没有 onClick(DialogInterface, int) 方法
+ *（NoSuchMethodException），也没有 ScreenShareOptionKt 类
+ *（ClassNotFoundException），而且点完按钮后连 setResult 都没走过，
+ * 说明按钮的回调在 ColorOS 上根本没走到授权那一步，只是把弹窗关了。
+ * 所以 v1.5 不再猜方法名：先把 Activity、Dialog 和按钮回调的真实类名、
+ * 方法名全部打到日志里，下次按日志里出现的名字直接调对的方法。
  */
 public class MainHook implements IXposedHookLoadPackage {
 
@@ -72,13 +69,83 @@ public class MainHook implements IXposedHookLoadPackage {
     // 最近一次授权 Activity 的 setResult 结果码（-1=RESULT_OK 已授权，0=CANCELED）
     private static int sLastSetResult = Integer.MIN_VALUE;
 
+    // v1.5：方法清单只打一次（每个 SystemUI 进程一次），免得每局都刷屏
+    private static boolean sMethodsLogged = false;
+
+    /** v1.5 诊断：把 Activity 及其父类的所有方法名打到日志里。 */
+    private void logActivityMethods(Activity activity) {
+        if (sMethodsLogged) {
+            return;
+        }
+        sMethodsLogged = true;
+        try {
+            Class<?> c = activity.getClass();
+            while (c != null && !c.getName().equals("java.lang.Object")) {
+                XposedBridge.log(TAG + ": methods of " + c.getName());
+                for (Method m : c.getDeclaredMethods()) {
+                    StringBuilder sb = new StringBuilder("  ");
+                    sb.append(m.getName()).append("(");
+                    Class<?>[] ps = m.getParameterTypes();
+                    for (int i = 0; i < ps.length; i++) {
+                        if (i > 0) {
+                            sb.append(", ");
+                        }
+                        sb.append(ps[i].getSimpleName());
+                    }
+                    sb.append(")");
+                    XposedBridge.log(TAG + sb.toString());
+                }
+                c = c.getSuperclass();
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": logActivityMethods failed " + t);
+        }
+    }
+
+    /** v1.5 诊断：打 Dialog 的类名和正面按钮回调的真实类名。 */
+    private void logDialogInfo(Dialog dialog) {
+        try {
+            XposedBridge.log(TAG + ": dialog class="
+                    + dialog.getClass().getName());
+            if (dialog instanceof AlertDialog) {
+                Button btn = ((AlertDialog) dialog)
+                        .getButton(DialogInterface.BUTTON_POSITIVE);
+                if (btn != null) {
+                    XposedBridge.log(TAG + ": positive button class="
+                            + btn.getClass().getName()
+                            + " text=" + btn.getText());
+                    try {
+                        Method getListenerInfo = View.class
+                                .getDeclaredMethod("getListenerInfo");
+                        getListenerInfo.setAccessible(true);
+                        Object info = getListenerInfo.invoke(btn);
+                        Field f = info.getClass()
+                                .getDeclaredField("mOnClickListener");
+                        f.setAccessible(true);
+                        Object listener = f.get(info);
+                        XposedBridge.log(TAG + ": positive button listener="
+                                + (listener == null ? "null"
+                                : listener.getClass().getName()));
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG
+                                + ": get button listener failed " + t);
+                    }
+                } else {
+                    XposedBridge.log(TAG + ": positive button is null");
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": logDialogInfo failed " + t);
+        }
+    }
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         // 只进 SystemUI，不进王者本身，不碰其他应用
         if (!"com.android.systemui".equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + ": loaded in SystemUI v1.4");
+        XposedBridge.log(TAG + ": loaded in SystemUI v1.5");
 
         // 诊断：hook Activity.setResult，只记录屏授权 Activity 的结果码。
         // 下次日志里看到 -1 就是授权拿到了，0 就是授权没拿到。
@@ -255,6 +322,8 @@ public class MainHook implements IXposedHookLoadPackage {
                 return;
             }
         }
+        // v1.5：先把真实方法名打出来，再走原来的流程
+        logActivityMethods(activity);
         // v1.4：先绕开按钮直接授权——调 Activity 自己的授权方法，不依赖
         // 按钮的回调接线。成功就不用再点按钮、不用进循环。
         if (tryDirectGrant(activity)) {
@@ -348,6 +417,8 @@ public class MainHook implements IXposedHookLoadPackage {
 
     /** 直接对一个 Dialog 点「开始」：先试 AlertDialog 正面按钮，再按文案扫。 */
     private boolean tryClickDialog(Dialog dialog) {
+        // v1.5：先记下 Dialog 和按钮回调的真实身份，再点
+        logDialogInfo(dialog);
         try {
             if (dialog instanceof AlertDialog) {
                 Button btn = ((AlertDialog) dialog)
