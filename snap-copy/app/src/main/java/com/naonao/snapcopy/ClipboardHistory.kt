@@ -1,9 +1,13 @@
 package com.naonao.snapcopy
 
+import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -30,6 +34,47 @@ data class ClipItem(
 
 object ClipboardHistory {
     const val MAX_ITEMS = 30
+    private const val TAG = "SnapCopyHistory"
+
+    /**
+     * v5.0：从系统剪贴板同步一张图片进历史（面板每次打开都调一次）。
+     * 只认 URI 指向的图片（ClipData.getItemAt(0).uri）。同一条 URI
+     * 只同步一次（记在 prefs 里），避免每次打开面板都重复存一张。
+     * 读不到流（对方 App 没给权限）就跳过、不报错、不造假条目。
+     * 返回 true 表示新存了一张。
+     */
+    fun syncFromSystemClipboard(context: Context): Boolean {
+        return try {
+            val clipboard =
+                context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip ?: return false
+            if (clip.itemCount == 0) return false
+            val uri: Uri = clip.getItemAt(0).uri ?: return false
+            val uriStr = uri.toString()
+            if (uriStr == SnapPrefs.lastSyncedClipUri(context)) return false
+            val bytes = try {
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            } catch (e: Exception) {
+                Log.w(TAG, "sync clip image unreadable: $e")
+                null
+            } ?: return false
+            if (bytes.size < 1024) return false
+            val dir = ScreenshotHelper.historyDir(context)
+            val dest = File(dir, "clip_${System.currentTimeMillis()}.png")
+            FileOutputStream(dest).use { it.write(bytes) }
+            if (!dest.exists() || dest.length() == 0L) return false
+            SnapPrefs.setLastSyncedClipUri(context, uriStr)
+            trim(context)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "syncFromSystemClipboard failed", e)
+            false
+        }
+    }
+
+    /** 系统剪贴板里当前文字（面板用它当一条“临时卡片”，不写入历史）。 */
+    fun systemClipboardText(context: Context): String? =
+        ScreenshotHelper.readSystemClipboardText(context)
 
     private fun metaFile(context: Context): File =
         File(ScreenshotHelper.historyDir(context), "meta.json")
@@ -125,7 +170,12 @@ object ClipboardHistory {
 
     fun favoriteCount(context: Context): Int = listItems(context).count { it.favorite }
 
-    /** 把一张图存进历史（已在历史目录里的不重复拷）。 */
+    /** 把一张图存进历史（已在历史目录里的不重复拷）。
+     * v5.0：文件名加随机后缀——同一毫秒内连拷两张也不会互相覆盖
+     * （之前都是 shot_<毫秒>.png，同一毫秒会丢一张）。
+     * 存失败不再悄悄吞掉：Log.e 留一条，调用方能知道历史没写进去
+     * （v4 之前这里 catch 后返回 null、调用方也不检查返回值，
+     * 历史写失败了用户只看到“已复制”，面板里却永远没图）。 */
     fun add(context: Context, src: File): File? {
         return try {
             val dir = ScreenshotHelper.historyDir(context)
@@ -133,11 +183,15 @@ object ClipboardHistory {
                 trim(context)
                 return src
             }
-            val dest = File(dir, "shot_${System.currentTimeMillis()}.png")
+            val dest = File(
+                dir,
+                "shot_${System.currentTimeMillis()}_${(1000..9999).random()}.png"
+            )
             src.copyTo(dest, overwrite = true)
             trim(context)
             dest
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "add failed for ${src.absolutePath}", e)
             null
         }
     }
