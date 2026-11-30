@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 不需要联网权限 -->
+
+    <application
+        android:label="SnapCopy"
+        android:theme="@style/Theme.SnapCopy">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".GestureEditorActivity"
+            android:exported="false"
+            android:label="手势编辑器" />
+
+        <activity
+            android:name=".CropActivity"
+            android:exported="false"
+            android:label="裁剪后复制" />
+
+        <activity
+            android:name=".DrawRectActivity"
+            android:exported="false"
+            android:theme="@style/Theme.SnapCopy.Translucent"
+            android:label="画框截取" />
+
+        <activity
+            android:name=".ClipboardActivity"
+            android:exported="false"
+            android:theme="@style/Theme.SnapCopy.Translucent"
+            android:label="剪贴板" />
+
+        <service
+            android:name=".SnapAccessibilityService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <service
+            android:name=".SnapKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="保持截屏手势与剪贴板服务运行" />
+        </service>
+
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.naonao.snapcopy.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- LSPosed 平滑光标组件（与截屏 App 同一个 APK，独立组件） -->
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="SnapCopy 平滑光标：在任何 App 打字时，系统光标平滑滑动而不是瞬间跳动。不画自己的光标，不改输入框。首次在 LSPosed 启用后需重启一次，之后开关和速度实时生效。" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="82" />
+        <!-- 不写 xposedscope：用户在 LSPosed 里勾选需要生效的 App（或全选） -->
+    </application>
+
+</manifest>
