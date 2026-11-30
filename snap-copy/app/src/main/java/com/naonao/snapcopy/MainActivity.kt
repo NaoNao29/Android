@@ -1,8 +1,12 @@
 package com.naonao.snapcopy
 
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -43,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.naonao.snapcopy.ui.DarkGlassButton
 import com.naonao.snapcopy.ui.DarkGlassCard
 import com.naonao.snapcopy.ui.SnapDarkBackground
@@ -56,16 +61,18 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 
 /**
- * v3.0 主界面：底部液态玻璃 TabBar，3 个分区——截屏 / 剪贴板 / 光标。
+ * v4.0 主界面：底部液态玻璃 TabBar，3 个分区——截屏 / 剪贴板 / 光标。
  * v2 的“手势”tab 随画手势触发一起删了（GestureStore / GestureRecognizer /
  * GestureEditorActivity 三个文件已删），边缘手柄换成了悬浮球，
- * 截屏 tab 里改配悬浮球：位置重置 + 每个手势绑什么动作。
+ * 截屏 tab 里改配悬浮球：位置重置 + 每个手势绑什么动作 + 移动方式
+ * （直接拖动 / 长按后拖动）。
  *
  * - 截屏：总开关、悬浮球（位置重置）、悬浮球手势（单击/双击/长按/上滑/
  *   下滑/左滑/右滑各绑一个动作）、立即截屏、权限直达行。
  * - 剪贴板：打开面板（走无障碍服务的 overlay，不 startActivity）、
- *   条数、保存文字、清空。
- * - 光标：开关、速度、LSPosed 直达、hook 加载状态、诊断。
+ *   条数、保存文字、识别文字（最新一张图）、清空。
+ * - 光标：开关、速度、LSPosed 直达、分步诊断（LSPosed / 模块启用 /
+ *   配置文件 / 已加载 App）、光标测试输入框、导出诊断。
  *
  * 权限行全部可点，点一下直接跳到对应的设置页（root 开 KernelSU、
  * 无障碍开系统无障碍页、悬浮窗开本 App 授权页、LSPosed 开管理器、
@@ -83,6 +90,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private data class HookApp(val packageName: String, val label: String, val timeMs: Long)
+
+    /** v4.0 光标诊断快照（IO 线程读完再交给 UI）。 */
+    private data class CursorDiag(
+        val lsposedInstalled: Boolean,
+        val configJson: String?,
+        val configTime: String?,
+        val testMode: Boolean
+    )
 
     private var refreshTick by mutableStateOf(0)
 
@@ -129,47 +144,111 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 读 CursorHook 留下的 marker 文件，知道 hook 到底加载进哪些 App 了。
-     * 只认 24 小时内的；文件名里的包名是 hook 写时处理过的（非字母数字变 _）。
+     * v4.0：读 CursorHook 留下的 marker 文件（/data/local/tmp 里，
+     * 经 su 列出），知道 hook 到底加载进哪些 App 了。只认 24 小时内的；
+     * 文件名里的包名是 hook 写时处理过的（非字母数字变 _），
+     * 但文件内容第一行就是原包名，以内容为准。
      */
     private fun loadHookApps(): List<HookApp> {
-        val out = mutableListOf<HookApp>()
         val now = System.currentTimeMillis()
-        val dirs = listOfNotNull(
-            getExternalFilesDir(null),
-            File("/data/local/tmp")
-        )
-        for (dir in dirs) {
-            val files = try {
-                dir.listFiles()?.filter {
-                    it.isFile && (it.name.startsWith("cursor_hook_") ||
-                        it.name.startsWith("snapcopy_hook_"))
-                } ?: emptyList()
-            } catch (_: Exception) {
-                emptyList()
+        return SnapPrefs.listTmpHookMarkers()
+            .filter { now - it.second <= 24 * 60 * 60_000L }
+            .distinctBy { it.first }
+            .sortedByDescending { it.second }
+            .map { (pkg, time) ->
+                val label = try {
+                    val info = packageManager.getApplicationInfo(pkg, 0)
+                    packageManager.getApplicationLabel(info).toString()
+                } catch (_: PackageManager.NameNotFoundException) {
+                    pkg
+                } catch (_: Exception) {
+                    pkg
+                }
+                HookApp(pkg, label, time)
             }
-            for (file in files) {
+    }
+
+    /** v4.0：光标诊断快照（IO 线程上调：读 /data/local/tmp 要走 su）。 */
+    private fun loadCursorDiag(): CursorDiag {
+        return CursorDiag(
+            lsposedInstalled = Permissions.isLsposedInstalled(this),
+            configJson = SnapPrefs.readTmpCursorJson(),
+            configTime = SnapPrefs.tmpCursorJsonTime(),
+            testMode = SnapPrefs.isCursorTestMode()
+        )
+    }
+
+    /** v4.0：把光标诊断写到 下载/snapcopy_cursor_diag.txt，发给开发者看。 */
+    private fun exportCursorDiag(diag: CursorDiag?, hookApps: List<HookApp>) {
+        Thread {
+            val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+            val sb = StringBuilder()
+            sb.append("SnapCopy 光标诊断\n")
+            sb.append("时间：").append(fmt.format(java.util.Date())).append("\n")
+            sb.append("Android：").append(Build.VERSION.RELEASE)
+                .append("（API ").append(Build.VERSION.SDK_INT).append("）\n")
+            sb.append("设备：").append(Build.MANUFACTURER).append(" ")
+                .append(Build.MODEL).append("\n")
+            sb.append("LSPosed 已安装：")
+                .append(if (Permissions.isLsposedInstalled(this)) "是" else "否").append("\n")
+            sb.append("光标开关：")
+                .append(if (SnapPrefs.isCursorEnabled(this)) "开" else "关")
+                .append("，速度：").append(SnapPrefs.cursorDurationMs(this)).append("ms\n")
+            sb.append("测试模式：").append(if (SnapPrefs.isCursorTestMode()) "开" else "关").append("\n")
+            sb.append("配置文件 /data/local/tmp/snapcopy_cursor.json：\n")
+            sb.append(diag?.configJson ?: "读不到（hook 将用默认：开启，120ms）").append("\n")
+            sb.append("配置文件时间：").append(diag?.configTime ?: "读不到").append("\n")
+            sb.append("Hook 加载（24h 内）：\n")
+            if (hookApps.isEmpty()) {
+                sb.append("无\n")
+            } else {
+                hookApps.forEach {
+                    sb.append("• ").append(it.label).append("（").append(it.packageName)
+                        .append("）").append(fmt.format(java.util.Date(it.timeMs))).append("\n")
+                }
+            }
+            val text = sb.toString()
+            var savedPath: String? = null
+            // Android 10+ 用 MediaStore 写下载目录，不用存取权限
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
-                    val lines = file.readLines()
-                    if (lines.size < 2) continue
-                    val pkg = lines[0].trim()
-                    val time = lines[1].trim().toLongOrNull() ?: continue
-                    if (now - time > 24 * 60 * 60_000L) continue
-                    if (out.any { it.packageName == pkg }) continue
-                    val label = try {
-                        val info = packageManager.getApplicationInfo(pkg, 0)
-                        packageManager.getApplicationLabel(info).toString()
-                    } catch (_: PackageManager.NameNotFoundException) {
-                        pkg
-                    } catch (_: Exception) {
-                        pkg
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, "snapcopy_cursor_diag.txt")
+                        put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
                     }
-                    out.add(HookApp(pkg, label, time))
+                    val uri = contentResolver.insert(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+                    )
+                    if (uri != null) {
+                        contentResolver.openOutputStream(uri)?.use {
+                            it.write(text.toByteArray())
+                        }
+                        savedPath = "下载/snapcopy_cursor_diag.txt"
+                    }
                 } catch (_: Exception) {
                 }
             }
-        }
-        return out.sortedByDescending { it.timeMs }
+            if (savedPath == null) {
+                try {
+                    val dir = Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS
+                    )
+                    val f = File(dir, "snapcopy_cursor_diag.txt")
+                    f.writeText(text)
+                    savedPath = f.absolutePath
+                } catch (_: Exception) {
+                }
+            }
+            val path = savedPath
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    if (path != null) "诊断已导出到 $path" else "导出失败",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }.start()
     }
 
     @Composable
@@ -335,21 +414,10 @@ class MainActivity : ComponentActivity() {
                     DarkGlassButton(
                         text = "立即截屏（测试）",
                         onClick = {
-                            Thread {
-                                val file = ScreenshotHelper.takeScreenshot(this@MainActivity)
-                                runOnUiThread {
-                                    if (file == null) {
-                                        Toast.makeText(
-                                            this@MainActivity,
-                                            "截屏失败，请检查 root",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    } else {
-                                        ScreenshotHelper.copyImageToClipboard(this@MainActivity, file)
-                                        ScreenshotHelper.notifyThumbnail(this@MainActivity, file)
-                                    }
-                                }
-                            }.start()
+                            // v4.0：不直接截，走服务广播——服务截之前会先藏起
+                            // 悬浮球 / 悬浮小图 / 钉住图，截出来的图里不会有
+                            // 自己的悬浮窗。
+                            ScreenshotHelper.requestScreenshotNow(this@MainActivity)
                         }
                     )
                 }
@@ -372,6 +440,38 @@ class MainActivity : ComponentActivity() {
                             Toast.makeText(this@MainActivity, "已重置", Toast.LENGTH_SHORT).show()
                         }
                     )
+                }
+            }
+
+            // v4.0：悬浮球怎么移动。直接拖动靠时长+速度仲裁（快甩是滑动、
+            // 慢拖是移动）；长按后拖动要按住 400ms 抓住再拖，快甩永远不移球。
+            DarkGlassCard(hazeState = hazeState) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("移动悬浮球方式", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text(
+                        "直接拖动：快甩是滑动、慢拖是移动；长按后拖动：按住 400ms 抓住后再拖，快甩永远不移球。改完立即生效。",
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.6f)
+                    )
+                    var moveMode by remember { mutableStateOf(SnapPrefs.ballMoveMode(this@MainActivity)) }
+                    SnapPrefs.BallMoveMode.values().forEach { mode ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    moveMode = mode
+                                    SnapPrefs.setBallMoveMode(this@MainActivity, mode)
+                                }
+                                .padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(mode.label, fontSize = 15.sp, color = Color.White)
+                            if (mode == moveMode) {
+                                Text("✓", fontSize = 15.sp, color = Color(0xFF0A84FF))
+                            }
+                        }
+                    }
                 }
             }
 
@@ -454,7 +554,7 @@ class MainActivity : ComponentActivity() {
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                "v3.0 · 截屏只存私有缓存，不进相册",
+                "v4.0 · 截屏只存私有缓存，不进相册",
                 fontSize = 12.sp,
                 color = Color.White.copy(alpha = 0.45f)
             )
@@ -499,7 +599,7 @@ class MainActivity : ComponentActivity() {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("剪贴板", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Text(
-                        "共 $count 条，其中收藏 $favCount 条。点一下重新复制；按住拖出来、松手就粘贴到当前输入框。面板可以拖动、四个角拖着改大小。",
+                        "共 $count 条，其中收藏 $favCount 条。点一下重新复制；长按直接粘贴到当前输入框。图片卡片右上角 … 菜单里还有识别文字 / 钉住；面板可以拖动、四个角拖着改大小。",
                         fontSize = 13.sp,
                         color = Color.White.copy(alpha = 0.6f)
                     )
@@ -536,6 +636,31 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     DarkGlassButton(
+                        text = "识别文字（最新一张图）",
+                        onClick = {
+                            // v4.0：OCR 入口之一。先找剪贴板里最新的一张图，
+                            // 没有就退回上次截的图；都没有就提示。
+                            Thread {
+                                val latest = ClipboardHistory.listItems(this@MainActivity)
+                                    .firstOrNull { it.type == ClipType.IMAGE }
+                                    ?.filePath?.let { File(it) }?.takeIf { it.exists() }
+                                    ?: SnapPrefs.lastShotPath(this@MainActivity)
+                                        ?.let { File(it) }?.takeIf { it.exists() }
+                                runOnUiThread {
+                                    if (latest == null) {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "还没有截过图",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        ScreenshotHelper.requestOcr(this@MainActivity, latest)
+                                    }
+                                }
+                            }.start()
+                        }
+                    )
+                    DarkGlassButton(
                         text = "清空剪贴板历史",
                         onClick = {
                             ClipboardHistory.clear(this@MainActivity)
@@ -554,25 +679,15 @@ class MainActivity : ComponentActivity() {
     private fun CursorTab(hazeState: HazeState, hookApps: List<HookApp>) {
         var cursorEnabled by remember { mutableStateOf(SnapPrefs.isCursorEnabled(this)) }
         var cursorDuration by remember { mutableStateOf(SnapPrefs.cursorDurationMs(this).toFloat()) }
-        var showDiag by remember { mutableStateOf(false) }
-        var diagText by remember { mutableStateOf("") }
+        var diag by remember { mutableStateOf<CursorDiag?>(null) }
+        var testMode by remember { mutableStateOf(SnapPrefs.isCursorTestMode()) }
+        @Suppress("UNUSED_VARIABLE")
+        val tick = refreshTick
 
-        if (showDiag) {
-            AlertDialog(
-                onDismissRequest = { showDiag = false },
-                title = { Text("光标诊断", color = Color.White) },
-                text = {
-                    Text(
-                        diagText,
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        modifier = Modifier.verticalScroll(rememberScrollState())
-                    )
-                },
-                confirmButton = {
-                    TextButton(onClick = { showDiag = false }) { Text("关闭") }
-                }
-            )
+        // 诊断要走 su 读 /data/local/tmp，放 IO 线程；每次回这个 tab 都刷新一次
+        LaunchedEffect(tick) {
+            diag = withContext(Dispatchers.IO) { loadCursorDiag() }
+            testMode = withContext(Dispatchers.IO) { SnapPrefs.isCursorTestMode() }
         }
 
         Column(
@@ -640,63 +755,207 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // v4.0 诊断：一步一步对上号，每一步都能看到是真是假
             DarkGlassCard(hazeState = hazeState) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Hook 加载状态", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("诊断：一步一步对上号", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    DiagRow(
+                        title = "① LSPosed 已安装",
+                        ok = diag?.lsposedInstalled,
+                        detail = when {
+                            diag == null -> "正在检查…"
+                            diag!!.lsposedInstalled -> "已安装"
+                            else -> "没装 LSPosed 管理器"
+                        }
+                    )
+                    // ② 模块启用：App 检测不到，只能手动确认，给直达入口
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "② 模块已启用",
+                                fontSize = 14.sp,
+                                color = Color.White,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text("需手动确认", fontSize = 14.sp, color = Color(0xFFFFC107))
+                        }
+                        Text(
+                            "App 检测不到这一步：去 LSPosed → 模块，确认 SnapCopy 的开关是开的，作用域里勾了要打字的 App。",
+                            fontSize = 13.sp,
+                            color = Color.White.copy(alpha = 0.6f)
+                        )
+                        DarkGlassButton(
+                            text = "去 LSPosed 查看",
+                            onClick = {
+                                if (!Permissions.openLsposed(this@MainActivity)) {
+                                    Toast.makeText(this@MainActivity, "没装 LSPosed 管理器", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        )
+                    }
+                    DiagRow(
+                        title = "③ 配置文件已写入 /data/local/tmp",
+                        ok = if (diag == null) null else diag!!.configJson != null,
+                        detail = when {
+                            diag == null -> "正在检查…"
+                            diag!!.configJson != null -> diag!!.configJson!!
+                            else -> "读不到（hook 将用默认：开启，120ms）"
+                        }
+                    )
+                    diag?.configTime?.let {
+                        Text(
+                            "写入时间：$it",
+                            fontSize = 12.sp,
+                            color = Color.White.copy(alpha = 0.5f)
+                        )
+                    }
+                    Text(
+                        "④ Hook 已加载到 App（24 小时内）",
+                        fontSize = 14.sp,
+                        color = Color.White
+                    )
                     if (hookApps.isEmpty()) {
                         Text(
-                            "还没检测到 hook 加载进任何 App。\n" +
-                                "先确认：LSPosed 里启用了 SnapCopy、勾了 App、重启过手机。",
+                            "还没有 App 加载过 hook。上面 ①–③ 都对了、重启过一次手机，还是没有，就看下面的光标测试。",
                             fontSize = 13.sp,
                             color = Color.White.copy(alpha = 0.6f)
                         )
                     } else {
-                        Text(
-                            "Hook 已加载到：",
-                            fontSize = 14.sp,
-                            color = Color.White
-                        )
+                        val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
                         hookApps.forEach { app ->
-                            val time = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
-                                .format(java.util.Date(app.timeMs))
                             Text(
-                                "• ${app.label}（$time）",
+                                "• ${app.label}（${fmt.format(java.util.Date(app.timeMs))}）",
                                 fontSize = 13.sp,
                                 color = Color.White.copy(alpha = 0.8f)
                             )
                         }
                     }
                     DarkGlassButton(
-                        text = "诊断",
-                        onClick = {
-                            val json = SnapPrefs.readCursorJsonText(this@MainActivity)
-                                ?: "读不到（将用默认：开启，120ms）"
-                            val sb = StringBuilder()
-                            sb.append("\n").append(json).append("\n\n")
-                            sb.append("\n")
-                                .append(if (Permissions.isLsposedInstalled(this@MainActivity)) "已装" else "没装")
-                                .append("\n\n")
-                            sb.append("\n")
-                            if (hookApps.isEmpty()) {
-                                sb.append("无\n")
-                            } else {
-                                hookApps.forEach {
-                                    sb.append("• ${it.label}（${it.packageName}）\n")
-                                }
-                            }
-                            sb.append("\n\n")
-                                .append("1. LSPosed 里启用了 SnapCopy 模块？\n")
-                                .append("2. 作用域里勾了要打字的 App（或全选）？\n")
-                                .append("3. 勾完重启过一次手机？\n")
-                                .append("4. 上面“Hook 已加载”里有没有那个 App？\n")
-                                .append("5. 光标开关在这里是开着的？\n")
-                            diagText = sb.toString()
-                            showDiag = true
-                        },
+                        text = "刷新诊断",
+                        onClick = { refreshTick++ },
                         modifier = Modifier.padding(top = 4.dp)
                     )
                 }
             }
+
+            // v4.0 光标测试：hook 默认跳过 SnapCopy 自己，测试模式关掉这个跳过，
+            // 在这里打字就能立刻看到 hook 到底动不动
+            DarkGlassCard(hazeState = hazeState) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("光标测试", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text(
+                        "hook 默认跳过 SnapCopy 自己，所以平时在这里打字看不到效果。" +
+                            "开测试模式后，hook 不再跳过本 App：退出重进，在下面打字，" +
+                            "光标滑就是 hook 已加载；不滑就是 LSPosed 根本没把 hook 加载进来。",
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.6f)
+                    )
+                    AndroidView(
+                        factory = { ctx ->
+                            android.widget.EditText(ctx).apply {
+                                hint = "在这里打字，看看光标滑不滑"
+                                textSize = 16f
+                                setTextColor(android.graphics.Color.WHITE)
+                                setHintTextColor(0x80FFFFFF.toInt())
+                                val d = ctx.resources.displayMetrics.density
+                                setPadding(
+                                    (16 * d).toInt(), (14 * d).toInt(),
+                                    (16 * d).toInt(), (14 * d).toInt()
+                                )
+                                background = android.graphics.drawable.GradientDrawable().apply {
+                                    setColor(0xFF2C2C2E.toInt())
+                                    cornerRadius = 16 * d
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                    )
+                    DarkGlassButton(
+                        text = if (testMode) "关闭测试模式" else "开启测试模式",
+                        onClick = {
+                            val next = !testMode
+                            SnapPrefs.setCursorTestMode(next)
+                            testMode = next
+                            Toast.makeText(
+                                this@MainActivity,
+                                if (next) "测试模式已开：退出 App 重进，回来在这里打字"
+                                else "测试模式已关",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    )
+                    Text(
+                        "测试模式只用来定位问题，平时不用开着；测完关掉更干净。",
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.6f)
+                    )
+                }
+            }
+
+            DarkGlassCard(hazeState = hazeState) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("如果还是没效果", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text(
+                        "1. LSPosed → 模块 → SnapCopy 开关开了？\n" +
+                            "2. 作用域里勾了要打字的 App（想哪都有效就全选）？\n" +
+                            "3. 勾完重启过一次手机？\n" +
+                            "4. 上面诊断 ③ 配置文件读到了？\n" +
+                            "5. 诊断 ④ 里有那个 App？\n" +
+                            "6. 光标测试：开了测试模式、重进后打字，光标滑吗？\n" +
+                            "滑 = LSPosed 已加载、hook 能动，问题出在别的 App（比如微信的输入框走的不是同一条路）；" +
+                            "不滑 = LSPosed 根本没把 hook 加载进来，重点查 1–3。",
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.6f)
+                    )
+                    DarkGlassButton(
+                        text = "导出诊断",
+                        onClick = { exportCursorDiag(diag, hookApps) },
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    Text(
+                        "导出到 下载/snapcopy_cursor_diag.txt，里面有配置内容、hook 加载记录、系统版本，发给开发者看。",
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.6f)
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun DiagRow(title: String, ok: Boolean?, detail: String) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(title, fontSize = 14.sp, color = Color.White)
+                Text(detail, fontSize = 13.sp, color = Color.White.copy(alpha = 0.6f))
+            }
+            Text(
+                when (ok) {
+                    true -> "✓"
+                    false -> "✗"
+                    null -> "…"
+                },
+                fontSize = 16.sp,
+                color = when (ok) {
+                    true -> Color(0xFF4ADE80)
+                    false -> Color(0xFFFF6B6B)
+                    null -> Color.White.copy(alpha = 0.6f)
+                },
+                modifier = Modifier.padding(start = 8.dp)
+            )
         }
     }
 }
