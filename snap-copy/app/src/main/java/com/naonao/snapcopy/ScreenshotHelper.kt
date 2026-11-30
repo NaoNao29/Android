@@ -2,10 +2,15 @@ package com.naonao.snapcopy
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import java.io.File
@@ -14,6 +19,10 @@ import java.io.FileOutputStream
 /**
  * 核心：root 截屏 → 私有缓存 → FileProvider URI → 剪贴板。
  * 从不写 Pictures/Screenshots，不进 MediaStore，相册永远看不到。
+ * 只有用户在悬浮小图上点“保存”时，才会把那一张写进相册。
+ *
+ * v2.0 新增：保存到相册（MediaStore，用户主动点才写）、分享、
+ * 通知无障碍服务显示悬浮小图 / 钉住 / OCR 的广播。
  */
 object ScreenshotHelper {
 
@@ -69,16 +78,48 @@ object ScreenshotHelper {
         }
     }
 
-    /** Bitmap 先落到私有缓存再复制，内存里不长期留着。 */
-    fun copyBitmapToClipboard(context: Context, bitmap: Bitmap): Boolean {
+    /** 把文字放到剪贴板。 */
+    fun copyTextToClipboard(context: Context, text: String): Boolean {
+        return try {
+            val clipboard =
+                context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("SnapCopy", text))
+            Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
+            true
+        } catch (_: Exception) {
+            Toast.makeText(context, "复制失败", Toast.LENGTH_SHORT).show()
+            false
+        }
+    }
+
+    /** 读当前系统剪贴板里的文字（没有或不是文字就返回 null）。 */
+    fun readSystemClipboardText(context: Context): String? {
+        return try {
+            val clipboard =
+                context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip ?: return null
+            if (clip.itemCount == 0) return null
+            clip.getItemAt(0).text?.toString()?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Bitmap 先落到私有缓存，返回文件（不复制、不进历史，调用方自己决定）。 */
+    fun saveBitmapFile(context: Context, bitmap: Bitmap): File? {
         val out = File(shotsDir(context), "crop_${System.currentTimeMillis()}.png")
         return try {
             FileOutputStream(out).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            copyImageToClipboard(context, out, saveHistory = true)
-        } catch (e: Exception) {
-            Toast.makeText(context, "复制失败：${e.message}", Toast.LENGTH_SHORT).show()
-            false
+            if (out.exists() && out.length() > 0) out else null
+        } catch (_: Exception) {
+            null
         }
+    }
+
+    /** Bitmap 先落到私有缓存再复制，内存里不长期留着。 */
+    fun copyBitmapToClipboard(context: Context, bitmap: Bitmap): Boolean {
+        val out = saveBitmapFile(context, bitmap) ?: return false
+        return copyImageToClipboard(context, out, saveHistory = true)
     }
 
     /** 在原图上按像素裁一块，越界自动夹紧；返回 null 说明区域无效。 */
@@ -95,6 +136,110 @@ object ScreenshotHelper {
         } catch (_: Exception) {
             if (!full.isRecycled) full.recycle()
             null
+        }
+    }
+
+    // ---------- v2.0：悬浮小图 / 钉住 / OCR 通知无障碍服务 ----------
+
+    /** 请无障碍服务在当前屏幕上显示悬浮小图（不启动 Activity，不切任务）。 */
+    fun notifyThumbnail(context: Context, file: File) {
+        try {
+            context.sendBroadcast(
+                Intent(SnapAccessibilityService.ACTION_SHOW_THUMBNAIL)
+                    .setPackage(context.packageName)
+                    .putExtra(SnapAccessibilityService.EXTRA_PATH, file.absolutePath)
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 请无障碍服务把这张图钉在屏幕上。 */
+    fun requestPin(context: Context, file: File) {
+        try {
+            context.sendBroadcast(
+                Intent(SnapAccessibilityService.ACTION_PIN_IMAGE)
+                    .setPackage(context.packageName)
+                    .putExtra(SnapAccessibilityService.EXTRA_PATH, file.absolutePath)
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 请无障碍服务打开剪贴板 overlay。 */
+    fun requestClipboardOverlay(context: Context) {
+        try {
+            context.sendBroadcast(
+                Intent(SnapAccessibilityService.ACTION_SHOW_CLIPBOARD)
+                    .setPackage(context.packageName)
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 请无障碍服务对这张图做 OCR / 扫码，结果用 overlay 面板显示。 */
+    fun requestOcr(context: Context, file: File) {
+        try {
+            context.sendBroadcast(
+                Intent(SnapAccessibilityService.ACTION_OCR)
+                    .setPackage(context.packageName)
+                    .putExtra(SnapAccessibilityService.EXTRA_PATH, file.absolutePath)
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 分享图片（调系统分享面板）。 */
+    fun shareImage(context: Context, file: File) {
+        try {
+            val uri = uriFor(context, file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(
+                Intent.createChooser(intent, "分享截图")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            Toast.makeText(context, "分享失败：${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * 用户主动点的“保存到相册”：把这一张写进 Pictures/SnapCopy。
+     * 平时截屏、复制、裁剪都不会走这里，相册看不到。
+     */
+    fun saveToGallery(context: Context, file: File): Boolean {
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(
+                        MediaStore.Images.Media.RELATIVE_PATH,
+                        Environment.DIRECTORY_PICTURES + "/SnapCopy"
+                    )
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+            val uri = context.contentResolver.insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+            ) ?: return false
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                file.inputStream().use { it.copyTo(out) }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                context.contentResolver.update(uri, values, null, null)
+            }
+            Toast.makeText(context, "已保存到相册", Toast.LENGTH_SHORT).show()
+            true
+        } catch (e: Exception) {
+            Toast.makeText(context, "保存失败：${e.message}", Toast.LENGTH_SHORT).show()
+            false
         }
     }
 }
