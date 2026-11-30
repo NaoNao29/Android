@@ -86,4 +86,86 @@ object OcrHelper {
             onResult(OcrResult(null, qr))
         }
     }
+
+    /**
+     * v3.0 简单分词：把 ML Kit 认出的整段文字切成可点选的词片。
+     * 注意：这不是真正的 NLP 分词器，只是一个确定性切分规则——
+     * 先按空白和标点切开，再把长的连续中文串按 2 字切块（余 3 字自成一片，
+     * 避免最后剩 1 个单字），字母数字串保持原样（英文单词 / 数字不拆）。
+     * 例如“今天加班3小时，很累”→ [今天, 加班, 3, 小时, 很累]。
+     */
+    fun segmentWords(text: String): List<String> {
+        val out = mutableListOf<String>()
+        val cjkRun = StringBuilder()
+        val alnumRun = StringBuilder()
+        fun flushCjk() {
+            if (cjkRun.isEmpty()) return
+            val run = cjkRun.toString()
+            cjkRun.clear()
+            if (run.length <= 4) {
+                out.add(run)
+            } else {
+                var i = 0
+                while (i < run.length) {
+                    val remain = run.length - i
+                    val take = if (remain == 3) 3 else minOf(2, remain)
+                    out.add(run.substring(i, i + take))
+                    i += take
+                }
+            }
+        }
+        fun flushAlnum() {
+            if (alnumRun.isNotEmpty()) {
+                out.add(alnumRun.toString())
+                alnumRun.clear()
+            }
+        }
+        for (ch in text) {
+            when {
+                ch.isWhitespace() || isPunctuation(ch) -> {
+                    flushCjk()
+                    flushAlnum()
+                }
+                isCjk(ch) -> {
+                    flushAlnum()
+                    cjkRun.append(ch)
+                }
+                ch.isLetterOrDigit() -> {
+                    flushCjk()
+                    alnumRun.append(ch)
+                }
+                else -> {
+                    flushCjk()
+                    flushAlnum()
+                }
+            }
+        }
+        flushCjk()
+        flushAlnum()
+        return out
+    }
+
+    private fun isCjk(ch: Char): Boolean {
+        val block = Character.UnicodeBlock.of(ch)
+        return block == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS ||
+            block == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS_EXTENSION_A ||
+            block == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS_EXTENSION_B ||
+            block == Character.UnicodeBlock.CJK_COMPATIBILITY_IDEOGRAPHS ||
+            block == Character.UnicodeBlock.HIRAGANA ||
+            block == Character.UnicodeBlock.KATAKANA ||
+            block == Character.UnicodeBlock.HANGUL_SYLLABLES
+    }
+
+    private fun isPunctuation(ch: Char): Boolean {
+        val type = Character.getType(ch)
+        return type == Character.CONNECTOR_PUNCTUATION.toInt() ||
+            type == Character.DASH_PUNCTUATION.toInt() ||
+            type == Character.START_PUNCTUATION.toInt() ||
+            type == Character.END_PUNCTUATION.toInt() ||
+            type == Character.INITIAL_QUOTE_PUNCTUATION.toInt() ||
+            type == Character.FINAL_QUOTE_PUNCTUATION.toInt() ||
+            type == Character.OTHER_PUNCTUATION.toInt() ||
+            type == Character.MATH_SYMBOL.toInt() ||
+            type == Character.OTHER_SYMBOL.toInt()
+    }
 }
