@@ -33,12 +33,145 @@ import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 
 /**
- * iOS 27 液态玻璃风格：一律用这套组件，不要各写各的。
- * 玻璃 = 背景模糊（Haze 1.6.10：hazeSource 挂背景、hazeEffect 挂卡片，默认样式就是
- * 20dp 模糊 + 淡色）+ 白 18% 底 + 白 35% 描边 + 顶部高光线。
- * Haze 挂掉时（比如低端机）底色和描边还在，视觉不会垮。
- * 动画 = 弹簧 dampingRatio 0.7 / stiffness 300，按压缩到 0.96。
+ * v2.0 深色磨砂（Snapper 3 / 截图里的剪贴板面板那个调子）：
+ * 底 #121212 渐变 + 卡片 #1E1E1E 85% + 白 12% 描边 + 24dp 圆角，
+ * 选中态是蓝色玻璃（和截图里“全部”那个蓝色药丸一样）。
+ * Haze 挂上时卡片会糊住底下的内容，挂不上时底色和描边还在。
  */
+
+@Composable
+fun SnapDarkBackground(
+    hazeState: HazeState,
+    content: @Composable BoxScope.() -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        Color(0xFF141A17),
+                        Color(0xFF101623),
+                        Color(0xFF1A1226)
+                    )
+                )
+            )
+            .hazeSource(hazeState)
+    ) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .fillMaxWidth(0.7f)
+                .height(220.dp)
+                .background(
+                    Brush.radialGradient(
+                        listOf(Color(0xFF1E5C3A).copy(alpha = 0.55f), Color.Transparent)
+                    )
+                )
+        )
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth(0.8f)
+                .height(260.dp)
+                .background(
+                    Brush.radialGradient(
+                        listOf(Color(0xFF1D3A6E).copy(alpha = 0.5f), Color.Transparent)
+                    )
+                )
+        )
+        content()
+    }
+}
+
+@Composable
+fun DarkGlassCard(
+    modifier: Modifier = Modifier,
+    hazeState: HazeState? = null,
+    content: @Composable BoxScope.() -> Unit
+) {
+    val shape = RoundedCornerShape(24.dp)
+    var cardModifier = modifier
+        .clip(shape)
+        .background(Color(0xFF1E1E1E).copy(alpha = 0.85f))
+        .border(1.dp, Color.White.copy(alpha = 0.12f), shape)
+    if (hazeState != null) {
+        cardModifier = cardModifier.hazeEffect(hazeState)
+    }
+    Box(modifier = cardModifier) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth(0.85f)
+                .height(1.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(
+                            Color.Transparent,
+                            Color.White.copy(alpha = 0.35f),
+                            Color.Transparent
+                        )
+                    )
+                )
+        )
+        Box(modifier = Modifier.padding(16.dp)) { content() }
+    }
+}
+
+@Composable
+fun DarkGlassButton(
+    text: String,
+    modifier: Modifier = Modifier,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.96f else 1f,
+        animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMediumLow),
+        label = "dark_glass_press"
+    )
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        interactionSource = interactionSource,
+        modifier = modifier.graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        },
+        shape = RoundedCornerShape(20.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (selected) Color(0xFF0A84FF)
+            else Color.White.copy(alpha = 0.12f),
+            contentColor = Color.White,
+            disabledContainerColor = Color.White.copy(alpha = 0.06f),
+            disabledContentColor = Color.White.copy(alpha = 0.35f)
+        )
+    ) {
+        Text(text)
+    }
+}
+
+/** 蓝色药丸 / 灰色药丸切换片（剪贴板顶部那排 tab 用的就是这个）。 */
+@Composable
+fun DarkChip(
+    text: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    DarkGlassButton(
+        text = text,
+        onClick = onClick,
+        modifier = modifier,
+        selected = selected,
+        enabled = enabled
+    )
+}
+
 
 fun <T> snapSpring() = spring<T>(dampingRatio = 0.7f, stiffness = 300f)
 
