@@ -27,21 +27,13 @@
             android:label="手势编辑器" />
 
         <activity
-            android:name=".CropActivity"
-            android:exported="false"
-            android:label="裁剪后复制" />
-
-        <activity
-            android:name=".DrawRectActivity"
-            android:exported="false"
-            android:theme="@style/Theme.SnapCopy.Translucent"
-            android:label="画框截取" />
-
-        <activity
             android:name=".ClipboardActivity"
             android:exported="false"
             android:theme="@style/Theme.SnapCopy.Translucent"
             android:label="剪贴板" />
+
+        <!-- v2.0：CropActivity / DrawRectActivity 已删除。
+             裁剪和画框都在无障碍服务的 overlay 里做，不启动 Activity、不切任务。 -->
 
         <service
             android:name=".SnapAccessibilityService"
