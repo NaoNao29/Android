@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -57,8 +58,9 @@ import kotlin.math.sin
  * 1. 画手势触发彻底删除：GestureDrawView / 手柄长按菜单 / 手势编辑器入口全删，
  *    GestureRecognizer.kt / GestureStore.kt / GestureEditorActivity.kt 三个文件已删。
  *    TabBar 从 4 个减到 3 个：截屏 / 剪贴板 / 光标。
- * 2. 边缘手柄换成悬浮球：56dp 液态玻璃圆球，TYPE_ACCESSIBILITY_OVERLAY，
- *    窗口就 56dp 大，球外面的触摸全部透传给底下 App。3 秒不动半藏到最近边缘、
+ * 2. 边缘手柄换成悬浮球：48dp 液态玻璃圆球，TYPE_ACCESSIBILITY_OVERLAY，
+ *    窗口就 48dp 大，球外面的触摸全部透传给底下 App。3 秒不动贴边缩小、
+ *    点一下弹回（v5.0：v3/v4 的“藏一半”废弃，见 overlayParams 注释）。
  *    点一下弹回 100%；可自由拖动，松手停哪是哪，位置存 prefs。
  *    球上手势（单击/双击/长按/上滑/下滑/左滑/右滑）各绑一个动作，
  *    在 MainActivity 截屏 tab 的“悬浮球手势”里配，默认：单击=截全屏并复制、
@@ -98,6 +100,9 @@ class SnapAccessibilityService : AccessibilityService() {
         const val ACTION_SHOW_CLIPBOARD = "com.naonao.snapcopy.SHOW_CLIPBOARD"
         const val ACTION_OCR = "com.naonao.snapcopy.OCR"
         const val ACTION_SCREENSHOT_NOW = "com.naonao.snapcopy.SCREENSHOT_NOW"
+        const val ACTION_CLIPBOARD_CHANGED = "com.naonao.snapcopy.CLIPBOARD_CHANGED"
+        const val ACTION_SELECT_ALL_REQUEST = "com.naonao.snapcopy.SELECT_ALL_REQUEST"
+        const val ACTION_COPY_REQUEST = "com.naonao.snapcopy.COPY_REQUEST"
         const val EXTRA_PATH = "path"
         const val EXTRA_TEXT = "text"
 
@@ -114,18 +119,34 @@ class SnapAccessibilityService : AccessibilityService() {
                 Intent(ACTION_PASTE_REQUEST).setPackage(context.packageName)
             )
         }
+
+        /** v5.0：App 里（剪贴板 tab 的测试按钮）让服务对当前输入框全选。 */
+        fun requestSelectAll(context: Context) {
+            context.sendBroadcast(
+                Intent(ACTION_SELECT_ALL_REQUEST).setPackage(context.packageName)
+            )
+        }
+
+        /** v5.0：App 里让服务复制当前输入框的选中内容。 */
+        fun requestCopy(context: Context) {
+            context.sendBroadcast(
+                Intent(ACTION_COPY_REQUEST).setPackage(context.packageName)
+            )
+        }
     }
 
     private val windowManager by lazy { getSystemService(WINDOW_SERVICE) as WindowManager }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
-    // v3.0：悬浮球（替代 v2 的边缘手柄）。窗口就 56dp 大，球外不挡触摸。
+    // v3.0：悬浮球（替代 v2 的边缘手柄）。窗口就 48dp 大，球外不挡触摸。
     private var ballView: View? = null
     private var ballParams: WindowManager.LayoutParams? = null
-    private var ballHalfHidden = false
+    // v5.0：闲置贴边缩小状态（替代 v4 的半藏）。true = 当前是贴边+缩小+变淡。
+    private var ballIdleShrunk = false
     private var ballIdleRunnable: Runnable? = null
     // v4.0：球的半藏/唤醒动画句柄（新动画开始前先取消旧的，免得两个抢位置）。
+    // v5.0：半藏已改成贴边缩小，句柄仍复用（闲置动画 / 唤醒动画）。
     private var ballHideAnimator: ValueAnimator? = null
     private var ballWakeAnimator: ValueAnimator? = null
 
@@ -146,6 +167,7 @@ class SnapAccessibilityService : AccessibilityService() {
     private var pinContentH = 0
     private var cropOverlay: View? = null
     private var clipboardWrapper: View? = null
+    private var clipboardPanelView: ClipboardPanelView? = null
     private var clipboardClosing = false
     private var ocrResultView: View? = null
     // 30 秒超时自动移除的保护（裁剪 / OCR）
@@ -157,6 +179,8 @@ class SnapAccessibilityService : AccessibilityService() {
                 ACTION_OVERLAY_ON -> addOverlays()
                 ACTION_OVERLAY_OFF -> removeOverlays()
                 ACTION_PASTE_REQUEST -> performPaste()
+                ACTION_SELECT_ALL_REQUEST -> performSelectAll()
+                ACTION_COPY_REQUEST -> performCopy()
                 ACTION_SHOW_THUMBNAIL -> intent.getStringExtra(EXTRA_PATH)?.let {
                     showFloatingThumbnail(File(it))
                 }
@@ -182,6 +206,8 @@ class SnapAccessibilityService : AccessibilityService() {
             addAction(ACTION_OVERLAY_ON)
             addAction(ACTION_OVERLAY_OFF)
             addAction(ACTION_PASTE_REQUEST)
+            addAction(ACTION_SELECT_ALL_REQUEST)
+            addAction(ACTION_COPY_REQUEST)
             addAction(ACTION_SHOW_THUMBNAIL)
             addAction(ACTION_PIN_IMAGE)
             addAction(ACTION_PIN_TEXT)
@@ -266,7 +292,14 @@ class SnapAccessibilityService : AccessibilityService() {
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                // v5.0：必须加 FLAG_LAYOUT_NO_LIMITS——不加它，WindowManager
+                // 会把 overlay 窗口的位置夹在屏内，窗口伸不进状态栏、也伸
+                // 不出屏幕边缘。v4 的悬浮球“藏一半”就是死在这上面：
+                // hideBallHalf 把 x 写成 -size/2，系统当场夹回 0，
+                // 用户只看到透明度降了、球根本没往外藏；裁剪窗口的 y=0
+                // 也被夹到状态栏下面，框选不到状态栏、底栏还被顶出屏外。
+                or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             android.graphics.PixelFormat.TRANSLUCENT
         ).apply { this.gravity = gravity }
     }
@@ -276,21 +309,42 @@ class SnapAccessibilityService : AccessibilityService() {
      * 加 FLAG_LAYOUT_INSET_DECOR，盖住状态栏那一块。
      * 裁剪 overlay 用它，框选范围才能到屏幕最顶上（y=0）；
      * 之前 MATCH_PARENT 的窗口会被系统 inset 挡住状态栏区域。
+     *
+     * v5.0：v4 这样写在真机上还是没盖住状态栏（用户截图：框顶停在
+     * 状态栏下面、底栏被顶出屏外一半）。两个原因：
+     * ① screenWidthPx()/screenHeightPx() 用的是 resources.displayMetrics，
+     *    那是 App 可用区尺寸，不是物理屏尺寸；② 没加
+     *    FLAG_LAYOUT_NO_LIMITS，窗口被夹在内容框里，y=0 落在状态栏
+     *    下面、整窗往下错一位，底栏就被顶出去了。
+     * 本版改用 getRealMetrics 的物理尺寸 + FLAG_LAYOUT_NO_LIMITS，
+     * 并且 showCropOverlay 里加完窗口后实测一次 view 在屏上的位置，
+     * 偏了就把 params.y 补回来（见 showCropOverlay 末尾的自纠正）。
      */
     private fun fullScreenOverlayParams(): WindowManager.LayoutParams {
         return WindowManager.LayoutParams(
-            screenWidthPx(),
-            screenHeightPx(),
+            realScreenWidthPx(),
+            realScreenHeightPx(),
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                or WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR,
+                or WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR
+                or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             android.graphics.PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = 0
             y = 0
+        }
+    }
+
+    /** 导航栏（手势条）高度：底栏要留出它，不然又被挡住一半。 */
+    private fun navigationBarHeightPx(): Int {
+        return try {
+            val id = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+            if (id > 0) resources.getDimensionPixelSize(id) else 0
+        } catch (_: Exception) {
+            0
         }
     }
 
@@ -377,10 +431,31 @@ class SnapAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun ballSizePx(): Int = dp(56)
+    private fun ballSizePx(): Int = dp(48)
 
     private fun screenWidthPx(): Int = resources.displayMetrics.widthPixels
     private fun screenHeightPx(): Int = resources.displayMetrics.heightPixels
+
+    /** 物理屏尺寸（含状态栏/导航栏），裁剪窗口用它，不用 displayMetrics。 */
+    private fun realScreenWidthPx(): Int {
+        return try {
+            val m = android.util.DisplayMetrics()
+            windowManager.defaultDisplay.getRealMetrics(m)
+            m.widthPixels
+        } catch (_: Exception) {
+            screenWidthPx()
+        }
+    }
+
+    private fun realScreenHeightPx(): Int {
+        return try {
+            val m = android.util.DisplayMetrics()
+            windowManager.defaultDisplay.getRealMetrics(m)
+            m.heightPixels
+        } catch (_: Exception) {
+            screenHeightPx()
+        }
+    }
 
     /** 按 prefs 里的中心比例算出球左上角坐标（保证整颗球在屏内）。 */
     private fun ballHomeXY(): Pair<Int, Int> {
@@ -406,7 +481,7 @@ class SnapAccessibilityService : AccessibilityService() {
             windowManager.addView(view, params)
             ballView = view
             ballParams = params
-            ballHalfHidden = false
+            ballIdleShrunk = false
             animateAppear(view)
             scheduleBallIdle()
         } catch (_: Exception) {
@@ -423,44 +498,62 @@ class SnapAccessibilityService : AccessibilityService() {
         ballView?.let { safeRemoveView(it) }
         ballView = null
         ballParams = null
-        ballHalfHidden = false
+        ballIdleShrunk = false
     }
 
 
-    /** 3 秒无交互就闲置：400ms 淡到 40% + 滑到最近边缘藏一半（留一半可点）。 */
+    /** 3 秒无交互就闲置（按“闲置时”设置走贴边缩小 / 只变淡 / 不处理）。 */
     private fun scheduleBallIdle() {
         ballIdleRunnable?.let { mainHandler.removeCallbacks(it) }
-        val r = Runnable { hideBallHalf() }
+        val r = Runnable { applyBallIdle() }
         ballIdleRunnable = r
         mainHandler.postDelayed(r, 3000)
     }
 
     /**
-     * v4.0 半藏重写：位置动画必须改窗口的 LayoutParams.x（updateViewLayout），
-     * 不能只改 view 的 translation——translation 不动 overlay 窗口的触摸区，
-     * 球看起来挪了、手指点的位置还是原地。
-     * v3 的教训：动画每帧都调了 updateViewLayout，但动画结束没有强制一次
-     * 最终位置，个别机型上最后一帧被吞，球就“只降了透明度、没往外藏”。
-     * 这里动画结束时再强制写一次最终 x + alpha + updateViewLayout。
+     * v5.0 闲置方案（v4 的“藏一半”已废弃，原因见 overlayParams 注释：
+     * 没加 FLAG_LAYOUT_NO_LIMITS 时 x=-size/2 会被夹回 0，球根本不动，
+     * 只剩透明度在变；而且就算能出屏，半个球露在外面也不好点）。
+     * 新方案全程在屏内，不依赖窗口能不能出屏：
+     * - 贴边缩小（默认）：400ms 滑到最近的边缘贴边（x=0 或
+     *   screenWidth-size，整颗球都在屏内）+ view 缩到 70% + 淡到 35%。
+     *   缩小用 view.setScaleX/Y（一定生效），不靠改窗口大小。
+     * - 只变淡：只淡到 40%，位置大小不动。
+     * - 不处理：什么都不做。
+     * 闲置时球的“家”不变：点一下只恢复大小和透明度，位置留在边缘，
+     * 下次拖动/松手才会把新位置存 prefs。
      */
-    private fun hideBallHalf() {
+    private fun applyBallIdle() {
         val view = ballView ?: return
         val params = ballParams ?: return
-        if (ballHalfHidden) return
+        if (ballIdleShrunk) return
+        when (SnapPrefs.ballIdleMode(this)) {
+            SnapPrefs.BallIdleMode.NONE -> return
+            SnapPrefs.BallIdleMode.FADE_ONLY -> {
+                ballIdleShrunk = true
+                view.animate().alpha(0.4f).setDuration(400).start()
+                return
+            }
+            SnapPrefs.BallIdleMode.EDGE_SHRINK -> { /* 下面走 */ }
+        }
         ballHideAnimator?.cancel()
         ballWakeAnimator?.cancel()
         val size = ballSizePx()
         val centerX = params.x + size / 2f
-        val targetX = if (centerX < screenWidthPx() / 2f) -size / 2 else screenWidthPx() - size / 2
+        val targetX = if (centerX < screenWidthPx() / 2f) 0 else screenWidthPx() - size
         val startX = params.x
         val startAlpha = view.alpha
-        ballHalfHidden = true
+        val startScale = view.scaleX
+        ballIdleShrunk = true
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 400
             addUpdateListener {
                 val t = it.animatedValue as Float
                 params.x = (startX + (targetX - startX) * t).toInt()
-                view.alpha = startAlpha + (0.4f - startAlpha) * t
+                view.alpha = startAlpha + (0.35f - startAlpha) * t
+                val s = startScale + (0.7f - startScale) * t
+                view.scaleX = s
+                view.scaleY = s
                 try {
                     windowManager.updateViewLayout(view, params)
                 } catch (_: Exception) {
@@ -468,9 +561,10 @@ class SnapAccessibilityService : AccessibilityService() {
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
-                    // 强制最终位置：哪怕中间有帧被吞，结束时也一定藏到位。
                     params.x = targetX
-                    view.alpha = 0.4f
+                    view.alpha = 0.35f
+                    view.scaleX = 0.7f
+                    view.scaleY = 0.7f
                     try {
                         windowManager.updateViewLayout(view, params)
                     } catch (_: Exception) {
@@ -484,45 +578,38 @@ class SnapAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * v4.0 唤醒：半藏时不再瞬间跳回屏内，改成 200ms 滑回整颗 + 透明度回 100%。
-     * 返回唤醒后的目标 x（prefs 里存的位置），供手指按下的拖动计算用——
-     * 拖动要从“球要去的位置”开始算，动画和拖动才不会抢位置。
-     * 动画进行中手指一动就取消动画，拖动接管。
+     * v5.0 唤醒：闲置后点一下，200ms 内大小和透明度弹回 100%，
+     * 位置留在贴边的边缘（不跳回原来的“家”）。返回当前 x，
+     * 供手指按下的拖动计算用。动画进行中手指一动就取消动画，拖动接管。
      */
     private fun wakeBallAnimated(): Int {
         val view = ballView ?: return 0
         val params = ballParams ?: return 0
         ballIdleRunnable?.let { mainHandler.removeCallbacks(it) }
         ballIdleRunnable = null
-        val (homeX, _) = ballHomeXY()
-        if (!ballHalfHidden) {
+        if (!ballIdleShrunk) {
             scheduleBallIdle()
             return params.x
         }
         ballHideAnimator?.cancel()
         ballWakeAnimator?.cancel()
-        val startX = params.x
         val startAlpha = view.alpha
-        ballHalfHidden = false
+        val startScale = view.scaleX
+        ballIdleShrunk = false
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 200
             addUpdateListener {
                 val t = it.animatedValue as Float
-                params.x = (startX + (homeX - startX) * t).toInt()
                 view.alpha = startAlpha + (1f - startAlpha) * t
-                try {
-                    windowManager.updateViewLayout(view, params)
-                } catch (_: Exception) {
-                }
+                val s = startScale + (1f - startScale) * t
+                view.scaleX = s
+                view.scaleY = s
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
-                    params.x = homeX
                     view.alpha = 1f
-                    try {
-                        windowManager.updateViewLayout(view, params)
-                    } catch (_: Exception) {
-                    }
+                    view.scaleX = 1f
+                    view.scaleY = 1f
                     ballWakeAnimator = null
                 }
             })
@@ -530,7 +617,7 @@ class SnapAccessibilityService : AccessibilityService() {
         ballWakeAnimator = anim
         anim.start()
         scheduleBallIdle()
-        return homeX
+        return params.x
     }
 
     /**
@@ -639,12 +726,12 @@ class SnapAccessibilityService : AccessibilityService() {
             val moveMode = SnapPrefs.ballMoveMode(this@SnapAccessibilityService)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    // 半藏时唤醒动画回屏内；拖动基准按唤醒目标位置算，
-                    // 动画进行中一动就取消动画，拖动接管，不抢位置。
+                    // 闲置缩小后点一下：大小和透明度弹回 100%，位置留在边缘；
+                    // 拖动基准就是当前位置，动画进行中一动就取消动画，拖动接管。
                     val wakeTargetX = wakeBallAnimated()
                     downRawX = event.rawX
                     downRawY = event.rawY
-                    // 拖动基准按唤醒目标位置算（半藏时就是回屏内的位置）
+                    // 拖动基准就是当前位置（闲置贴边后球就留在边缘）
                     downParamsX = wakeTargetX
                     downParamsY = params.y
                     downTime = SystemClock.uptimeMillis()
@@ -860,50 +947,138 @@ class SnapAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** 当前获得焦点的可编辑输入框（没有就返回 null）。 */
+    /**
+     * 当前获得焦点的可编辑输入框（没有就返回 null）。
+     * v5.0：v4 只调了 findFocus(FOCUS_INPUT) + 一次树遍历，而且拿到
+     * 节点后既不 refresh、也不校验是不是真能编辑——节点是旧的、
+     * 或者根本不是输入框时，performAction 静默失败，用户只看到
+     * “什么都没发生”。本版：先 refresh 整棵树，再按 FOCUS_INPUT →
+     * FOCUS_ACCESSIBILITY → 树遍历的顺序找，回来先 refresh 节点、
+     * 再确认 isEditable，否则继续找下一个候选。
+     */
     private fun focusedEditable(): AccessibilityNodeInfo? {
         val root = rootInActiveWindow ?: return null
-        return root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?: findEditableFocused(root)
+        try {
+            root.refresh()
+        } catch (_: Exception) {
+        }
+        val candidates = listOfNotNull(
+            try {
+                root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            } catch (_: Exception) {
+                null
+            },
+            try {
+                root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+            } catch (_: Exception) {
+                null
+            },
+            findEditableFocused(root)
+        )
+        for (node in candidates) {
+            try {
+                node.refresh()
+            } catch (_: Exception) {
+            }
+            if (node.isEditable) return node
+        }
+        return null
     }
 
     /**
      * 全选：API 里根本没有 ACTION_SELECT_ALL 这个动作（API 35 的
      * AccessibilityNodeInfo / AccessibilityAction 里都没有它），
      * 所以直接用 ACTION_SET_SELECTION 选满全程（0..全文长度）。
+     * v5.0：v4 的 Bundle key（ACTION_ARGUMENT_SELECTION_START_INT）
+     * 本身是对的（javap 查过 android.jar，确实有这两个常量），
+     * 真正的问题在别处：节点没 refresh 时 node.text 经常是 null，
+     * text.length = 0，选区 0..0 等于没选，用户看不到任何变化；
+     * 输入框不支持这个动作时 performAction 直接返回 false，v4 只
+     * 弹了句“全选失败”也没说为什么。本版先 refresh、拿刷新后的
+     * 文本长度、空输入框直接说明、再校验 actionList 里有没有
+     * ACTION_SET_SELECTION，最后把结果和字数都告诉用户、记 Log。
      */
     private fun performSelectAll() {
         val node = focusedEditable()
         if (node == null) {
-            Toast.makeText(this, "先点一下输入框", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "没找到输入框，先点一下输入框", Toast.LENGTH_SHORT).show()
+            Log.i("SnapCopyAction", "selectAll: no editable focused node")
             return
         }
         val text = node.text?.toString() ?: ""
-        val ok = node.performAction(
-            AccessibilityNodeInfo.ACTION_SET_SELECTION,
-            Bundle().apply {
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, text.length)
-            }
-        )
+        if (text.isEmpty()) {
+            Toast.makeText(this, "输入框里没有文字", Toast.LENGTH_SHORT).show()
+            Log.i("SnapCopyAction", "selectAll: focused node has empty text")
+            return
+        }
+        val supported = try {
+            node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_SELECTION }
+        } catch (_: Exception) {
+            true
+        }
+        if (!supported) {
+            Toast.makeText(this, "这个输入框不支持全选", Toast.LENGTH_SHORT).show()
+            Log.i("SnapCopyAction", "selectAll: node does not support ACTION_SET_SELECTION")
+            return
+        }
+        val ok = try {
+            node.performAction(
+                AccessibilityNodeInfo.ACTION_SET_SELECTION,
+                Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, text.length)
+                }
+            )
+        } catch (e: Exception) {
+            Log.w("SnapCopyAction", "selectAll performAction threw", e)
+            false
+        }
+        Log.i("SnapCopyAction", "selectAll: performAction=$ok len=${text.length}")
         Toast.makeText(
             this,
-            if (ok) "已全选" else "全选失败：这个输入框不支持",
+            if (ok) "已全选 ${text.length} 个字" else "全选失败：这个输入框不支持",
             Toast.LENGTH_SHORT
         ).show()
     }
 
-    /** 复制当前选中内容（没选中就复制不了，会提示）。 */
+    /**
+     * 复制当前选中内容。v5.0：v4 直接调 ACTION_COPY，没选中任何文字
+     * 时框架直接返回 false，用户只看到“复制失败”；本版先查
+     * getTextSelectionStart/End，有选区才调，没选区就明说
+     * “先选中要复制的文字”，并把结果记 Log。
+     */
     private fun performCopy() {
         val node = focusedEditable()
         if (node == null) {
-            Toast.makeText(this, "先点一下输入框", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "没找到输入框，先点一下输入框", Toast.LENGTH_SHORT).show()
+            Log.i("SnapCopyAction", "copy: no editable focused node")
             return
         }
-        val ok = node.performAction(AccessibilityNodeInfo.ACTION_COPY)
+        val selStart = try {
+            node.textSelectionStart
+        } catch (_: Exception) {
+            -1
+        }
+        val selEnd = try {
+            node.textSelectionEnd
+        } catch (_: Exception) {
+            -1
+        }
+        if (selStart < 0 || selEnd < 0 || selEnd <= selStart) {
+            Toast.makeText(this, "先选中要复制的文字", Toast.LENGTH_SHORT).show()
+            Log.i("SnapCopyAction", "copy: no selection (start=$selStart end=$selEnd)")
+            return
+        }
+        val ok = try {
+            node.performAction(AccessibilityNodeInfo.ACTION_COPY)
+        } catch (e: Exception) {
+            Log.w("SnapCopyAction", "copy performAction threw", e)
+            false
+        }
+        Log.i("SnapCopyAction", "copy: performAction=$ok sel=$selStart..$selEnd")
         Toast.makeText(
             this,
-            if (ok) "已复制" else "复制失败：先选中要复制的文字",
+            if (ok) "已复制 ${selEnd - selStart} 个字" else "复制失败：这个输入框不支持复制",
             Toast.LENGTH_SHORT
         ).show()
     }
@@ -1699,6 +1874,20 @@ class SnapAccessibilityService : AccessibilityService() {
         /** 当前框（view 坐标）。真屏模式下这就是屏幕坐标，截图模式下要再换算。 */
         fun viewRect(): RectF? = rect?.let { RectF(it) }
 
+        /**
+         * v5.0：当前框的屏幕坐标 = view 坐标 + view 在屏上的位置。
+         * 真屏模式下裁剪必须用它，不能直接用 viewRect()——v4 直接把
+         * view 坐标当位图坐标用，窗口一旦被系统往下错一位（状态栏
+         * 那一下），裁出来的图就跟着错一位。窗口纠正到位时它和
+         * viewRect() 是一样的；纠不回来时它至少保证裁的位置是对的。
+         */
+        fun screenRect(): RectF? {
+            val r = rect ?: return null
+            val loc = IntArray(2)
+            getLocationOnScreen(loc)
+            return RectF(r.left + loc[0], r.top + loc[1], r.right + loc[0], r.bottom + loc[1])
+        }
+
         /** 框在原图里的像素区域（截图模式）；真屏模式返回 null，调用方直接用屏幕坐标裁。 */
         fun bitmapRect(): Rect? {
             val bmp = bitmap ?: return null
@@ -1789,6 +1978,18 @@ class SnapAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** 截屏位图的宽 ÷ 裁剪 view 的宽（view 是物理像素，正常是 1，
+     * 屏幕密度/截图尺寸有出入时也按这个比例换算，不会裁错位置）。 */
+    private fun bitmapScale(file: File, view: View): Float {
+        return try {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+            if (opts.outWidth > 0 && view.width > 0) opts.outWidth.toFloat() / view.width else 1f
+        } catch (_: Exception) {
+            1f
+        }
+    }
+
     /**
      * 统一裁剪入口。file == null：直接在真屏上画框（确认时再截屏）；
      * file != null：截图铺底裁剪。点“复制”才截+裁+复制，之前只改框。
@@ -1800,6 +2001,13 @@ class SnapAccessibilityService : AccessibilityService() {
      * - 顶部提示文字删掉（挡视线，用户已经知道怎么画框）。
      * - 底栏 5 个小圆角药丸按钮：取消 / 重选 / 识别文字 / 钉住 / 复制
      *   （36dp 高、12sp、18dp 圆角）；识别和钉住在两种模式下都有。
+     *
+     * v5.0（用户实测：框顶到不了状态栏、底栏被盖住一半）：
+     * - v4 的参数在真机上没生效：窗口被系统往下错了一截。
+     *   本版窗口改用物理屏尺寸 + FLAG_LAYOUT_NO_LIMITS，
+     *   加完窗口后实测位置、偏了就把 y 补回来（自纠正）；
+     *   底栏留出导航栏高度 + 16dp，探出屏底也现场再加；
+     *   真屏裁剪用屏幕坐标 + 位图比例换算，不再直接拿 view 坐标当位图坐标。
      */
     fun showCropOverlay(file: File?) {
         closeCropOverlay()
@@ -1829,7 +2037,6 @@ class SnapAccessibilityService : AccessibilityService() {
                 barButton("取消") { closeCropOverlay() }
                 barButton("重选") { cropView.clearRect() }
                 barButton("识别文字") {
-                    val r = cropView.viewRect()
                     if (liveMode) {
                         // 先截一张干净的（悬浮层都藏起来），再按框裁出来识别；
                         // 识别面板关掉后裁剪 overlay 还在（不关），可以继续调框。
@@ -1839,10 +2046,15 @@ class SnapAccessibilityService : AccessibilityService() {
                                 Toast.makeText(this, "截屏失败，请检查 root", Toast.LENGTH_SHORT).show()
                                 return@captureScreenshotHidden
                             }
-                            val target = if (r != null && r.width() >= 10 && r.height() >= 10) {
+                            // v5.0：用屏幕坐标裁（不是 view 坐标），再按位图/view
+                            // 的比例换算——窗口被系统错位时 view 坐标会偏，屏幕
+                            // 坐标才是截出来的整屏位图的坐标。
+                            val sr = cropView.screenRect()
+                            val s = bitmapScale(shot, cropView)
+                            val target = if (sr != null && sr.width() >= 10 && sr.height() >= 10) {
                                 ScreenshotHelper.cropBitmap(
-                                    shot, r.left.toInt(), r.top.toInt(),
-                                    r.width().toInt(), r.height().toInt()
+                                    shot, (sr.left * s).toInt(), (sr.top * s).toInt(),
+                                    (sr.width() * s).toInt(), (sr.height() * s).toInt()
                                 )
                             } else {
                                 BitmapFactory.decodeFile(shot.absolutePath)
@@ -1878,10 +2090,15 @@ class SnapAccessibilityService : AccessibilityService() {
                                 closeCropOverlay()
                                 return@captureScreenshotHidden
                             }
-                            val cropped = ScreenshotHelper.cropBitmap(
-                                shot, r.left.toInt(), r.top.toInt(),
-                                r.width().toInt(), r.height().toInt()
-                            )
+                            // v5.0：屏幕坐标 + 比例换算（同“识别文字”）。
+                            val sr = cropView.screenRect()
+                            val s = bitmapScale(shot, cropView)
+                            val cropped = if (sr != null) {
+                                ScreenshotHelper.cropBitmap(
+                                    shot, (sr.left * s).toInt(), (sr.top * s).toInt(),
+                                    (sr.width() * s).toInt(), (sr.height() * s).toInt()
+                                )
+                            } else null
                             shot.delete()
                             if (cropped == null) {
                                 Toast.makeText(this, "裁剪失败", Toast.LENGTH_SHORT).show()
@@ -1931,11 +2148,16 @@ class SnapAccessibilityService : AccessibilityService() {
                             if (shot == null) {
                                 Toast.makeText(this, "截屏失败，请检查 root", Toast.LENGTH_SHORT).show()
                             } else {
-                                val cropped = ScreenshotHelper.cropBitmap(
-                                    shot,
-                                    r.left.toInt(), r.top.toInt(),
-                                    r.width().toInt(), r.height().toInt()
-                                )
+                                // v5.0：屏幕坐标 + 比例换算（同“识别文字”）。
+                                val sr = cropView.screenRect()
+                                val s = bitmapScale(shot, cropView)
+                                val cropped = if (sr != null) {
+                                    ScreenshotHelper.cropBitmap(
+                                        shot,
+                                        (sr.left * s).toInt(), (sr.top * s).toInt(),
+                                        (sr.width() * s).toInt(), (sr.height() * s).toInt()
+                                    )
+                                } else null
                                 if (cropped == null) {
                                     Toast.makeText(this, "裁剪失败", Toast.LENGTH_SHORT).show()
                                 } else {
@@ -1983,7 +2205,10 @@ class SnapAccessibilityService : AccessibilityService() {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
                     gravity = Gravity.BOTTOM
-                    bottomMargin = dp(8)
+                    // v5.0：底栏不能只留 8dp——窗口是整屏高，底部正好压在
+                    // 手势导航条上，v4 的按钮下半截被导航条盖住（用户截图里
+                    // 只剩“识别文…”半行）。留出导航栏高度 + 16dp。
+                    bottomMargin = navigationBarHeightPx() + dp(16)
                 }
                 root.addView(bar, barLp)
                 // 全屏窗口：显式整屏尺寸 + 顶起 0,0，盖住状态栏那一块，
@@ -1996,6 +2221,31 @@ class SnapAccessibilityService : AccessibilityService() {
                     root.alpha = 0f
                     root.animate().alpha(1f).setDuration(180).start()
                     scheduleAutoRemove(root)
+                    // v5.0 自纠正：加完窗口后实测它在屏上的真实位置。
+                    // v4 在真机上窗口仍被系统往下错了一截（状态栏那一下），
+                    // 框顶到不了状态栏、底栏被顶出屏外——光改参数不够，
+                    // 这里实测 top：偏了就把 params.y 减回来；底栏要是还
+                    // 探出屏底，就再加 bottomMargin。两种错位都现场纠。
+                    root.post {
+                        try {
+                            val loc = IntArray(2)
+                            root.getLocationOnScreen(loc)
+                            if (loc[1] != 0) {
+                                params.y = params.y - loc[1]
+                                windowManager.updateViewLayout(root, params)
+                            }
+                            val barLoc = IntArray(2)
+                            bar.getLocationOnScreen(barLoc)
+                            val overflow = barLoc[1] + bar.height -
+                                (realScreenHeightPx() - dp(8))
+                            if (overflow > 0) {
+                                barLp.bottomMargin = barLp.bottomMargin + overflow
+                                bar.layoutParams = barLp
+                                bar.requestLayout()
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
                 } catch (_: Exception) {
                     bitmap?.recycle()
                 }
@@ -2030,7 +2280,23 @@ class SnapAccessibilityService : AccessibilityService() {
      * MainActivity 的“打开剪贴板”和悬浮球长按都调这一个入口。
      */
     fun showClipboardOverlay() {
-        if (clipboardWrapper != null) return
+        // v5.0：面板已经开着时不要直接 return——之前的做法是“已经开着就
+        // 什么都不做”，但面板正在关（消失动画还没播完、clipboardWrapper
+        // 还没置空）时再点“打开剪贴板”，请求会被悄悄丢掉，面板直接消失。
+        // 本版：正在关就取消消失动画、恢复显示并刷新；已经开着就刷新一次。
+        if (clipboardWrapper != null) {
+            val panel = clipboardPanelView
+            val wrapper = clipboardWrapper
+            if (clipboardClosing && wrapper != null) {
+                wrapper.animate().cancel()
+                wrapper.alpha = 1f
+                wrapper.scaleX = 1f
+                wrapper.scaleY = 1f
+                clipboardClosing = false
+            }
+            panel?.refresh()
+            return
+        }
         try {
             val screenW = screenWidthPx()
             val screenH = screenHeightPx()
@@ -2052,6 +2318,7 @@ class SnapAccessibilityService : AccessibilityService() {
             val wrapper = FrameLayout(this)
             // 纯 View 面板，不再经过 Compose
             val panel = ClipboardPanelView(this) { closeClipboardOverlay(animated = true) }
+            clipboardPanelView = panel
             // 面板从拖动条下面开始，免得拖动条盖住面板自己的标题/搜索/关闭
             val contentLp = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2202,6 +2469,7 @@ class SnapAccessibilityService : AccessibilityService() {
             clipboardClosing = false
             safeRemoveView(wrapper)
             clipboardWrapper = null
+            clipboardPanelView = null
             return
         }
         clipboardClosing = true
@@ -2210,6 +2478,7 @@ class SnapAccessibilityService : AccessibilityService() {
             if (clipboardWrapper == wrapper) {
                 safeRemoveView(wrapper)
                 clipboardWrapper = null
+                clipboardPanelView = null
             }
         }
     }
@@ -2491,23 +2760,56 @@ class SnapAccessibilityService : AccessibilityService() {
      * 拖拽当粘贴：调用方先把图放进剪贴板，这里只找当前获得焦点的可编辑输入框，
      * 找到就 ACTION_PASTE。微信全屏聊天输入框没实现拖放接收，所以不走拖放，
      * 走粘贴——能手动粘贴图片的输入框就能用，不支持图片粘贴的输入框也粘不了。
+     * v5.0：v4 没检查剪贴板是不是空的，也没检查节点支不支持粘贴，
+     * 失败时只弹一句含糊的“已复制，到输入框粘贴”。本版：先查剪贴板
+     * 有没有内容（空就明说“剪贴板是空的”），再查节点支不支持
+     * ACTION_PASTE，performAction 的 true/false 和原因都记 Log、弹 toast。
      */
     private fun performPaste() {
+        val hasClip = try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip
+            clip != null && clip.itemCount > 0
+        } catch (_: Exception) {
+            false
+        }
+        if (!hasClip) {
+            Toast.makeText(this, "剪贴板是空的", Toast.LENGTH_SHORT).show()
+            Log.i("SnapCopyAction", "paste: clipboard empty")
+            return
+        }
         val root = rootInActiveWindow
         val target = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: findEditableFocused(root)
         if (target == null) {
-            Toast.makeText(this, "已复制，到输入框粘贴", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "没找到输入框，先点一下输入框", Toast.LENGTH_SHORT).show()
+            Log.i("SnapCopyAction", "paste: no editable focused node")
+            return
+        }
+        try {
+            target.refresh()
+        } catch (_: Exception) {
+        }
+        val supported = try {
+            target.actionList.any { it.id == AccessibilityNodeInfo.ACTION_PASTE }
+        } catch (_: Exception) {
+            true
+        }
+        if (!supported) {
+            Toast.makeText(this, "这个输入框不支持粘贴", Toast.LENGTH_SHORT).show()
+            Log.i("SnapCopyAction", "paste: node does not support ACTION_PASTE")
             return
         }
         val ok = try {
             target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("SnapCopyAction", "paste performAction threw", e)
             false
         }
+        Log.i("SnapCopyAction", "paste: performAction=$ok")
         Toast.makeText(
             this,
-            if (ok) "已粘贴" else "已复制，到输入框粘贴",
+            if (ok) "已粘贴" else "粘贴失败：这个输入框不支持粘贴",
             Toast.LENGTH_SHORT
         ).show()
     }
