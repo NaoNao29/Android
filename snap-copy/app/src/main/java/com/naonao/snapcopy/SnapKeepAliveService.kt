@@ -3,6 +3,7 @@ package com.naonao.snapcopy
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.os.Build
@@ -29,10 +30,20 @@ class SnapKeepAliveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // v2：通知栏里加一个“截屏”按钮。边缘手柄关掉后，截屏就走这里、
+        // 悬浮小图上的“截屏”、或 App 里的“立即截屏”。
+        val shotIntent = PendingIntent.getBroadcast(
+            this,
+            0,
+            Intent(SnapAccessibilityService.ACTION_SCREENSHOT_NOW)
+                .setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val notification = Notification.Builder(this, "snapcopy")
             .setContentTitle("SnapCopy 运行中")
-            .setContentText("边缘手势已启用：向内滑截屏，底部上滑开剪贴板")
+            .setContentText("手柄向内滑截屏，长按出手柄菜单")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .addAction(android.R.drawable.ic_menu_camera, "截屏", shotIntent)
             .setOngoing(true)
             .build()
         startForeground(1, notification)
