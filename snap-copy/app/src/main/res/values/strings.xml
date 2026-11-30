@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SnapCopy</string>
+    <string name="a11y_desc">SnapCopy 边缘手势：从屏幕边缘向内滑截屏、长按边缘画手势、底部上滑打开剪贴板；拖动剪贴板图片到输入框松手可粘贴。</string>
+</resources>
