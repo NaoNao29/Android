@@ -49,7 +49,11 @@ object ScreenshotHelper {
                 arrayOf("su", "-c", "screencap -p ${out.absolutePath}")
             )
             proc.waitFor()
-            if (proc.exitValue() == 0 && out.exists() && out.length() > 1024) out else null
+            if (proc.exitValue() == 0 && out.exists() && out.length() > 1024) {
+                // v3.0：记下上次截图，供悬浮球“钉住上次截图”用。
+                SnapPrefs.setLastShotPath(context, out.absolutePath)
+                out
+            } else null
         } catch (_: Exception) {
             null
         }
