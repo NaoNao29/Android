@@ -1309,10 +1309,16 @@ class SnapAccessibilityService : AccessibilityService() {
     private class OverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
         private val registry = LifecycleRegistry(this)
         private val savedStateController = SavedStateRegistryController.create(this)
-        // 注意：这里必须用函数式覆盖。override val lifecycle 在 Kotlin 2.0.21
-        // 的 K2 前端里对这个 Java 接口会报 "overrides nothing"（已隔离复现），
-        // 函数式在本地和 Gradle 里都能过。
-        override fun getLifecycle(): Lifecycle = registry
+        // 关键：LifecycleOwner 在 lifecycle 2.8.x 里是 Kotlin 接口（LifecycleOwner.kt），
+        // 抽象成员是 property `lifecycle`，不是 Java 方法 getLifecycle()。
+        // 之前写的 override fun getLifecycle() 在真编译器（Gradle 解析 2.8.5）上报
+        // "does not implement abstract member 'lifecycle'" + "'getLifecycle' overrides
+        // nothing"，构建 #23 就是这么失败的。本地旧 jar（lifecycle-common 2.3.1，
+        // Java 接口）上反过来是对的，所以本地检查会误判——以 Gradle 为准。
+        // （javap 验证：2.8.5 的 LifecycleOwner.class 来自 LifecycleOwner.kt，
+        //  含 Kotlin 元数据，成员是 val lifecycle。）
+        override val lifecycle: Lifecycle
+            get() = registry
         override val savedStateRegistry: SavedStateRegistry
             get() = savedStateController.savedStateRegistry
 
