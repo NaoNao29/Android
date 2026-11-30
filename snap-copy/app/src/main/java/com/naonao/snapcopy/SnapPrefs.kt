@@ -54,14 +54,35 @@ object SnapPrefs {
         SWIPE_RIGHT("swipe_right", "右滑")
     }
 
-    /** 每个手势能绑定的动作。 */
+    /** 每个手势能绑定的动作。v4.0 新增：全选 / 复制 / 粘贴。 */
     enum class BallAction(val key: String, val label: String) {
         FULL_COPY("full_copy", "截全屏并复制"),
         DRAW_RECT("draw_rect", "直接画框截图"),
         OPEN_CLIPBOARD("open_clipboard", "打开剪贴板"),
         PIN_LAST("pin_last", "钉住上次截图"),
         OPEN_SETTINGS("open_settings", "打开 SnapCopy 设置"),
+        SELECT_ALL("select_all", "全选"),
+        COPY("copy", "复制"),
+        PASTE("paste", "粘贴"),
         NONE("none", "无操作")
+    }
+
+    /**
+     * v4.0：悬浮球怎么移动。DIRECT = 直接拖动（快甩是滑动、慢拖是移动，
+     * 靠时长+速度仲裁）；LONG_PRESS = 长按 400ms 抓住后再拖，快甩永远不移球。
+     */
+    enum class BallMoveMode(val key: String, val label: String) {
+        DIRECT("direct", "直接拖动"),
+        LONG_PRESS("long_press", "长按后拖动")
+    }
+
+    fun ballMoveMode(context: Context): BallMoveMode {
+        val raw = prefs(context).getString("ball_move_mode", null)
+        return BallMoveMode.values().firstOrNull { it.key == raw } ?: BallMoveMode.DIRECT
+    }
+
+    fun setBallMoveMode(context: Context, mode: BallMoveMode) {
+        prefs(context).edit().putString("ball_move_mode", mode.key).apply()
     }
 
     private fun defaultAction(gesture: BallGesture): BallAction = when (gesture) {
@@ -205,9 +226,13 @@ object SnapPrefs {
     }
 
     /**
-     * 写两份 JSON：外部文件目录（App 可读）+ /data/local/tmp（所有进程都能读，
-     * Android 16 下也不受应用私有目录隔离影响）。写完都 chmod 644。
-     * /data/local/tmp 那份用 su 写，失败也不影响主功能。
+     * v4.0：写两份 JSON：外部文件目录（App 自己读诊断用）+ /data/local/tmp
+     * （所有进程都能读，Android 16 下也不受应用私有目录隔离影响）。
+     * /tmp 那份用 su 写，失败也不影响主功能。
+     * 注意：/sdcard/Android/data/... 那条路在 Android 11+ 上别的 App 根本读不到
+     * （分区存储），v4 起 hook 不再读它，这里也不再写它。
+     * su 脚本里顺手保证 /data/local/tmp 别人可进（o+x，没有才加，
+     * 不改它已有的写权限）、文件 644。
      */
     fun writeCursorJson(context: Context) {
         val text = cursorJsonText(context)
@@ -217,16 +242,84 @@ object SnapPrefs {
         }
         Thread {
             try {
-                val proc = Runtime.getRuntime().exec(
-                    arrayOf(
-                        "su", "-c",
-                        "echo '$text' > $CURSOR_JSON_TMP; chmod 644 $CURSOR_JSON_TMP"
-                    )
-                )
+                val script = "echo '$text' > $CURSOR_JSON_TMP; " +
+                    "p=\$(stat -c %a /data/local/tmp 2>/dev/null); " +
+                    "case \"\$p\" in *1|*5|*7) ;; *) chmod o+x /data/local/tmp 2>/dev/null;; esac; " +
+                    "chmod 644 $CURSOR_JSON_TMP"
+                val proc = Runtime.getRuntime().exec(arrayOf("su", "-c", script))
                 proc.waitFor()
             } catch (_: Exception) {
             }
         }.start()
+    }
+
+    /** 同步跑一条 su 命令，返回 (exitCode, stdout)。调用方必须在 IO 线程上调。 */
+    fun runSu(command: String): Pair<Int, String> {
+        return try {
+            val proc = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            proc.waitFor()
+            proc.exitValue() to out
+        } catch (_: Exception) {
+            -1 to ""
+        }
+    }
+
+    /** 经 su 读回 /data/local/tmp 里的光标配置文件（诊断用）。 */
+    fun readTmpCursorJson(): String? {
+        val (code, out) = runSu("cat $CURSOR_JSON_TMP")
+        return if (code == 0 && out.isNotBlank()) out else null
+    }
+
+    /** /data/local/tmp 里配置文件的最后修改时间（诊断用，读不到返回 null）。 */
+    fun tmpCursorJsonTime(): String? {
+        val (code, out) = runSu("stat -c %y $CURSOR_JSON_TMP 2>/dev/null")
+        return if (code == 0 && out.isNotBlank()) out else null
+    }
+
+    /** v4.0：光标测试模式开关文件（见 CursorHook）。 */
+    const val CURSOR_TEST_FLAG = "/data/local/tmp/snapcopy_cursor_test"
+
+    fun setCursorTestMode(enabled: Boolean) {
+        Thread {
+            try {
+                val cmd = if (enabled) "touch $CURSOR_TEST_FLAG; chmod 644 $CURSOR_TEST_FLAG"
+                else "rm -f $CURSOR_TEST_FLAG"
+                val proc = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
+                proc.waitFor()
+            } catch (_: Exception) {
+            }
+        }.start()
+    }
+
+    /** 测试模式是否开着（文件存在即开；用 File.exists 只要目录可进就能判断）。 */
+    fun isCursorTestMode(): Boolean {
+        return try {
+            File(CURSOR_TEST_FLAG).exists()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 经 su 列出 /data/local/tmp 里的 hook marker（snapcopy_hook_<包名>.txt），
+     * 每个返回 (包名, 时间戳毫秒)。App 自己直接 listFiles 那个目录经常被
+     * 权限挡住（目录没 r 权限），走 su 才稳。
+     */
+    fun listTmpHookMarkers(): List<Pair<String, Long>> {
+        val out = mutableListOf<Pair<String, Long>>()
+        val (code, list) = runSu("ls /data/local/tmp/snapcopy_hook_*.txt 2>/dev/null")
+        if (code != 0) return out
+        for (path in list.lines().filter { it.isNotBlank() }) {
+            val (_, content) = runSu("cat \"$path\" 2>/dev/null")
+            val lines = content.lines()
+            if (lines.size >= 2) {
+                val pkg = lines[0].trim()
+                val time = lines[1].trim().toLongOrNull() ?: continue
+                if (pkg.isNotBlank()) out.add(pkg to time)
+            }
+        }
+        return out
     }
 
     /**
