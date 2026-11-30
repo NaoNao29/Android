@@ -1,0 +1,63 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+
+android {
+    namespace 'com.naonao.snapcopy'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.naonao.snapcopy'
+        minSdk 28
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+        debug {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
+    buildFeatures {
+        compose true
+    }
+}
+
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2024.09.00"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.9.2")
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.5")
+
+    // iOS 27 液态玻璃：背景模糊（Haze）。
+    // 注意版本：Haze 1.7.x 是用 Kotlin 2.2/2.3 编的，和本工程的 Kotlin 2.0.21
+    // 元数据不兼容（kotlinc 会报 module was compiled with an incompatible version）。
+    // 1.6.10 已实测：和 2.0.21 兼容，且 hazeSource / hazeEffect / rememberHazeState
+    // 的用法和 1.7.x 一样。要升 1.7.x 得先把 Kotlin 升到 2.2+、连带升 AGP。
+    implementation("dev.chrisbanes.haze:haze:1.6.10")
+
+    // LSPosed / Xposed API，只编译用，运行时由框架提供。
+    compileOnly 'de.robv.android.xposed:api:82'
+
+    debugImplementation("androidx.compose.ui:ui-tooling")
+}
