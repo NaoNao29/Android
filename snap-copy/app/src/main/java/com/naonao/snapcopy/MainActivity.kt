@@ -427,7 +427,7 @@ class MainActivity : ComponentActivity() {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("悬浮球", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Text(
-                        "屏幕上的 56dp 玻璃圆球：3 秒不动会半藏到最近的边缘，点一下弹回；" +
+                        "屏幕上的 48dp 玻璃圆球：3 秒不动会贴到最近的边缘、缩到 70%、变淡，点一下弹回；" +
                             "拖着可以随便放，松手停哪是哪。球外面不挡底下 App 的点按。",
                         fontSize = 13.sp,
                         color = Color.White.copy(alpha = 0.6f)
@@ -468,6 +468,38 @@ class MainActivity : ComponentActivity() {
                         ) {
                             Text(mode.label, fontSize = 15.sp, color = Color.White)
                             if (mode == moveMode) {
+                                Text("✓", fontSize = 15.sp, color = Color(0xFF0A84FF))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // v5.0：悬浮球闲置时怎么办。贴边缩小是新方案（替代 v4 藏一半：
+            // 藏一半要把窗口移出屏外，系统会把位置夹回屏内所以一直没生效）。
+            DarkGlassCard(hazeState = hazeState) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("悬浮球闲置时", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text(
+                        "贴边缩小：3 秒不动滑到最近的边缘贴边、缩到 70%、淡到 35%，点一下弹回（位置留在边缘）；只变淡：只降透明度；不处理：一直原样。改完立即生效。",
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.6f)
+                    )
+                    var idleMode by remember { mutableStateOf(SnapPrefs.ballIdleMode(this@MainActivity)) }
+                    SnapPrefs.BallIdleMode.values().forEach { mode ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    idleMode = mode
+                                    SnapPrefs.setBallIdleMode(this@MainActivity, mode)
+                                }
+                                .padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(mode.label, fontSize = 15.sp, color = Color.White)
+                            if (mode == idleMode) {
                                 Text("✓", fontSize = 15.sp, color = Color(0xFF0A84FF))
                             }
                         }
@@ -586,12 +618,27 @@ class MainActivity : ComponentActivity() {
     private fun ClipboardTab(hazeState: HazeState) {
         var count by remember { mutableStateOf(0) }
         var favCount by remember { mutableStateOf(0) }
+        // v5.0 诊断行：历史里到底写进去没有，一眼就能看出来。
+        var diagLine by remember { mutableStateOf("正在读取…") }
         @Suppress("UNUSED_VARIABLE")
         val tick = refreshTick
 
         LaunchedEffect(tick) {
             count = withContext(Dispatchers.IO) { ClipboardHistory.count(this@MainActivity) }
             favCount = withContext(Dispatchers.IO) { ClipboardHistory.favoriteCount(this@MainActivity) }
+            diagLine = withContext(Dispatchers.IO) {
+                val items = ClipboardHistory.listItems(this@MainActivity)
+                val images = items.count { it.type == ClipType.IMAGE }
+                val texts = items.count { it.type == ClipType.TEXT }
+                val latest = items.maxOfOrNull { it.timeMs }
+                if (items.isEmpty()) {
+                    "剪贴板历史：还没有内容——截一张图再看这里有没有变"
+                } else {
+                    val time = SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                        .format(java.util.Date(latest ?: 0L))
+                    "剪贴板历史：$images 张图片 / $texts 条文字（最新：$time）"
+                }
+            }
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -599,10 +646,31 @@ class MainActivity : ComponentActivity() {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("剪贴板", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Text(
+                        diagLine,
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.6f)
+                    )
+                    Text(
                         "共 $count 条，其中收藏 $favCount 条。点一下重新复制；长按直接粘贴到当前输入框。图片卡片右上角 … 菜单里还有识别文字 / 钉住；面板可以拖动、四个角拖着改大小。",
                         fontSize = 13.sp,
                         color = Color.White.copy(alpha = 0.6f)
                     )
+                    // v5.0：全选 / 复制 / 粘贴测试行——不用先给悬浮球配手势，
+                    // 在这里点一下就能试（先点一下别的 App 的输入框再回来点）。
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DarkGlassButton(
+                            text = "全选",
+                            onClick = { SnapAccessibilityService.requestSelectAll(this@MainActivity) }
+                        )
+                        DarkGlassButton(
+                            text = "复制",
+                            onClick = { SnapAccessibilityService.requestCopy(this@MainActivity) }
+                        )
+                        DarkGlassButton(
+                            text = "粘贴",
+                            onClick = { SnapAccessibilityService.requestPaste(this@MainActivity) }
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         DarkGlassButton(
                             text = "打开剪贴板",
