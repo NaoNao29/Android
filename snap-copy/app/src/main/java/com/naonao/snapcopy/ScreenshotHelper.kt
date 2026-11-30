@@ -41,7 +41,11 @@ object ScreenshotHelper {
         }
     }
 
-    /** su 执行 screencap -p 写到私有缓存。成功返回文件，失败返回 null。 */
+    /** su 执行 screencap -p 写到私有缓存。成功返回文件，失败返回 null。
+     * v5.0：截完顺手 chmod 644——screencap 是 root 跑的，文件属主是 root，
+     * 个别 su 环境下 umask 会让它变成 600，App 自己读不了、拷进剪贴板
+     * 历史那步就会悄悄失败（ClipboardHistory.add 吞异常）。644 后
+     * App 一定能读，历史一定写得进去。 */
     fun takeScreenshot(context: Context): File? {
         val out = File(shotsDir(context), "shot_${System.currentTimeMillis()}.png")
         return try {
@@ -50,6 +54,13 @@ object ScreenshotHelper {
             )
             proc.waitFor()
             if (proc.exitValue() == 0 && out.exists() && out.length() > 1024) {
+                try {
+                    val chmod = Runtime.getRuntime().exec(
+                        arrayOf("su", "-c", "chmod 644 ${out.absolutePath}")
+                    )
+                    chmod.waitFor()
+                } catch (_: Exception) {
+                }
                 // v3.0：记下上次截图，供悬浮球“钉住上次截图”用。
                 SnapPrefs.setLastShotPath(context, out.absolutePath)
                 out
@@ -65,6 +76,9 @@ object ScreenshotHelper {
     /**
      * 把图片放到剪贴板。ClipData.newUri 会让系统给接收方临时授权读这个 URI，
      * 不用给每个 App 单独 grant。默认同时存一份到私有历史（最多 30 张）。
+     * v5.0：历史写失败不再悄悄过去——add() 返回 null 时 toast 说清楚
+     * （图已经复制出去了，只是没存进面板历史），并且每次复制都发
+     * ACTION_CLIPBOARD_CHANGED 广播，打开的剪贴板面板收到就立刻刷新。
      */
     fun copyImageToClipboard(context: Context, file: File, saveHistory: Boolean = true): Boolean {
         return try {
@@ -73,8 +87,14 @@ object ScreenshotHelper {
             val clipboard =
                 context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(clip)
-            if (saveHistory) ClipboardHistory.add(context, file)
-            Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
+            var historyOk = true
+            if (saveHistory) historyOk = ClipboardHistory.add(context, file) != null
+            notifyClipboardChanged(context)
+            Toast.makeText(
+                context,
+                if (historyOk) "已复制" else "已复制，但没存进剪贴板历史",
+                Toast.LENGTH_SHORT
+            ).show()
             true
         } catch (e: Exception) {
             Toast.makeText(context, "复制失败：${e.message}", Toast.LENGTH_SHORT).show()
@@ -82,12 +102,25 @@ object ScreenshotHelper {
         }
     }
 
-    /** 把文字放到剪贴板。 */
+    /** v5.0：剪贴板有新内容（图或文字）时广播，面板收到就刷新。 */
+    fun notifyClipboardChanged(context: Context) {
+        try {
+            context.sendBroadcast(
+                Intent(SnapAccessibilityService.ACTION_CLIPBOARD_CHANGED)
+                    .setPackage(context.packageName)
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 把文字放到剪贴板。v5.0：同样发广播，面板收到就刷新（会把这段
+     * 文字当临时卡片显示在最前面）。 */
     fun copyTextToClipboard(context: Context, text: String): Boolean {
         return try {
             val clipboard =
                 context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("SnapCopy", text))
+            notifyClipboardChanged(context)
             Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
             true
         } catch (_: Exception) {
