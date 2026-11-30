@@ -12,8 +12,8 @@ android {
         applicationId 'com.naonao.snapcopy'
         minSdk 28
         targetSdk 35
-        versionCode 1
-        versionName '1.0'
+        versionCode 2
+        versionName '2.0'
     }
 
     buildTypes {
@@ -44,7 +44,9 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.foundation:foundation-layout")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.5")
@@ -55,6 +57,15 @@ dependencies {
     // 1.6.10 已实测：和 2.0.21 兼容，且 hazeSource / hazeEffect / rememberHazeState
     // 的用法和 1.7.x 一样。要升 1.7.x 得先把 Kotlin 升到 2.2+、连带升 AGP。
     implementation("dev.chrisbanes.haze:haze:1.6.10")
+
+    // OCR：ML Kit 中文识别（离线捆绑模型，不用联网下载）。
+    // 两个 artifact 都在 Google Maven 上实测存在（2026-11-30 查 dl.google.com 返回 200）：
+    // text-recognition-chinese 16.0.1（release 16.0.1）、text-recognition 16.0.1。
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+
+    // 扫二维码：ZXing core，Maven Central 实测存在（2026-11-30 查 repo1 返回 200）。
+    implementation("com.google.zxing:core:3.5.3")
 
     // LSPosed / Xposed API，只编译用，运行时由框架提供。
     compileOnly 'de.robv.android.xposed:api:82'
