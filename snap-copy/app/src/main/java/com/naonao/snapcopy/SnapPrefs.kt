@@ -85,6 +85,41 @@ object SnapPrefs {
         prefs(context).edit().putString("ball_move_mode", mode.key).apply()
     }
 
+    /**
+     * v5.0：悬浮球闲置时的样子。EDGE_SHRINK（默认）= 滑到最近的边缘贴边 +
+     * 缩到 70% + 淡到 35%；FADE_ONLY = 只淡到 40%，位置和大小不动；
+     * NONE = 什么都不做。
+     * 注意 v4.0 的“藏一半”方案已废弃：它靠把窗口 x 移到屏外一半
+     * （-size/2），但 overlay 窗口没加 FLAG_LAYOUT_NO_LIMITS 时，
+     * WindowManager 会把窗口位置夹回屏内，x 根本移不出去——
+     * 所以 v3/v4 用户看到的都是“只降透明度、没往外藏”。
+     * 新方案全程在屏内（x 只移到 0 或 screenWidth-size），不依赖
+     * 窗口能不能出屏；缩小用 view 的 scale（一定生效）。
+     */
+    enum class BallIdleMode(val key: String, val label: String) {
+        EDGE_SHRINK("edge_shrink", "贴边缩小（默认）"),
+        FADE_ONLY("fade_only", "只变淡"),
+        NONE("none", "不处理")
+    }
+
+    fun ballIdleMode(context: Context): BallIdleMode {
+        val raw = prefs(context).getString("ball_idle_mode", null)
+        return BallIdleMode.values().firstOrNull { it.key == raw } ?: BallIdleMode.EDGE_SHRINK
+    }
+
+    fun setBallIdleMode(context: Context, mode: BallIdleMode) {
+        prefs(context).edit().putString("ball_idle_mode", mode.key).apply()
+    }
+
+    /** 上次从系统剪贴板同步进来的图片 URI（去重用，见 ClipboardHistory）。 */
+    fun lastSyncedClipUri(context: Context): String? =
+        prefs(context).getString("last_synced_clip_uri", null)
+
+    fun setLastSyncedClipUri(context: Context, uri: String?) {
+        if (uri == null) prefs(context).edit().remove("last_synced_clip_uri").apply()
+        else prefs(context).edit().putString("last_synced_clip_uri", uri).apply()
+    }
+
     private fun defaultAction(gesture: BallGesture): BallAction = when (gesture) {
         BallGesture.TAP -> BallAction.FULL_COPY
         BallGesture.DOUBLE_TAP -> BallAction.DRAW_RECT
@@ -103,7 +138,7 @@ object SnapPrefs {
         prefs(context).edit().putString("ball_action_${gesture.key}", action.key).apply()
     }
 
-    /** 悬浮球中心横坐标比例，默认 0.97（贴右边缘，半藏后刚好露一半）。 */
+    /** 悬浮球中心横坐标比例，默认 0.97（贴右边缘）。 */
     fun ballXFrac(context: Context): Float =
         prefs(context).getFloat(KEY_BALL_X_FRAC, 0.97f).coerceIn(0f, 1f)
 
