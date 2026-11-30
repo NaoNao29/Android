@@ -36,8 +36,7 @@ export ANDROID_HOME=~/android-sdk
 ./gradle-8.7/bin/gradle :app:assembleDebug
 ```
 
-注意：`NaoNao29/Android` 是私有库，安卓 Linux 构建每月免费 2000 分钟，
-够用，不必改公有。
+注意：`NaoNao29/Android` 已于 2026-11-30 改为公有库，构建免费。
 
 ## 首次设置
 
