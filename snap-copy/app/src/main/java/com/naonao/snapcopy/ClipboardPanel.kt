@@ -57,7 +57,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.naonao.snapcopy.ui.DarkChip
 import com.naonao.snapcopy.ui.DarkGlassButton
 import com.naonao.snapcopy.ui.DarkGlassCard
 import kotlinx.coroutines.Dispatchers
@@ -159,20 +158,22 @@ fun ClipboardPanelContent(onClose: () -> Unit) {
                         )
                     )
                 }
-                // tab 行：文件 / 链接目前存不了，灰掉，不造假数据
+                // tab 行：v3.0 改成小药丸——11sp 字、24dp 高、横向 6dp 内边距、
+                // 间距 6dp，一行瘦瘦地摆下，不再占一整条大按钮。
+                // 文件 / 链接目前存不了，灰掉显示，不造假数据
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 12.dp)
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    DarkChip("全部", tab == ClipTab.ALL, onClick = { tab = ClipTab.ALL })
-                    DarkChip("收藏", tab == ClipTab.FAV, onClick = { tab = ClipTab.FAV })
-                    DarkChip("图片", tab == ClipTab.IMAGE, onClick = { tab = ClipTab.IMAGE })
-                    DarkChip("文本", tab == ClipTab.TEXT, onClick = { tab = ClipTab.TEXT })
-                    DarkChip("文件", false, enabled = false, onClick = {})
-                    DarkChip("链接", false, enabled = false, onClick = {})
+                    SmallTabChip("全部", tab == ClipTab.ALL, onClick = { tab = ClipTab.ALL })
+                    SmallTabChip("收藏", tab == ClipTab.FAV, onClick = { tab = ClipTab.FAV })
+                    SmallTabChip("图片", tab == ClipTab.IMAGE, onClick = { tab = ClipTab.IMAGE })
+                    SmallTabChip("文本", tab == ClipTab.TEXT, onClick = { tab = ClipTab.TEXT })
+                    SmallTabChip("文件", false, enabled = false, onClick = {})
+                    SmallTabChip("链接", false, enabled = false, onClick = {})
                 }
                 Text(
                     if (dragging) "松手就粘贴到当前输入框"
@@ -477,5 +478,40 @@ private fun ClipCard(
                 }
             }
         }
+    }
+}
+
+/**
+ * v3.0 瘦 tab 药丸：11sp 字、24dp 高、横向 6dp 内边距。
+ * 不用 DarkChip（那是 Material3 Button，最小高度 40dp 压不下来）。
+ */
+@Composable
+private fun SmallTabChip(
+    text: String,
+    selected: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .height(24.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(
+                when {
+                    !enabled -> Color.White.copy(alpha = 0.06f)
+                    selected -> Color(0xFF0A84FF)
+                    else -> Color.White.copy(alpha = 0.12f)
+                }
+            )
+            .clickable(enabled = enabled) { onClick() }
+            .padding(horizontal = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text,
+            fontSize = 11.sp,
+            color = if (!enabled) Color.White.copy(alpha = 0.35f) else Color.White,
+            maxLines = 1
+        )
     }
 }
