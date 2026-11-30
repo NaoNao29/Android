@@ -21,10 +21,7 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".GestureEditorActivity"
-            android:exported="false"
-            android:label="手势编辑器" />
+        <!-- v3.0：GestureEditorActivity 已删除（画手势触发彻底移除）。 -->
 
         <activity
             android:name=".ClipboardActivity"
