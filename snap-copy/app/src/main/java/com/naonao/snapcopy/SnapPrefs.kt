@@ -9,31 +9,136 @@ import java.io.File
  * 全部设置都存在 SharedPreferences 里，触发时每次现读现用，
  * 所以改设置立即生效，不用重启 App、不用重启手机。
  *
- * v2.0 改动：
- * - 手势阈值改成 0.50–0.95（默认 0.75），对应新 $1 识别器的 0~1 分数。
- * - 光标配置不再只靠 XSharedPreferences：每次改开关/速度都同时写一份
- *   JSON 到 App 外部文件目录和 /data/local/tmp（su chmod 644），
- *   CursorHook 优先读 JSON，读不到才回退 XSharedPreferences，
- *   什么都读不到就默认开启 120ms，模块再也不会悄悄不生效。
+ * v3.0 改动：
+ * - 画手势触发彻底删除：GestureStore / GestureRecognizer / GestureEditorActivity
+ *   三个文件已删，gesture_threshold / long_press_ms 也不再读。
+ * - 边缘手柄删除：edge_side / handle_width_dp / handle_y_frac 不再读，
+ *   触发改成悬浮球（位置 + 每个手势绑定的动作都存这里）。
+ * - 区域模式（region_mode）删除：截屏方式现在由悬浮球每个手势单独配置，
+ *   不再有“每次都问 / 全屏后裁剪 / 直接画框”三选一。
+ * - 新增：悬浮球位置、悬浮球手势动作、上次截图路径、剪贴板面板尺寸位置。
+ * - 光标配置 JSON 双写（外部文件目录 + /data/local/tmp）保持不变。
  */
 object SnapPrefs {
     const val FILE = "snapcopy_prefs"
     const val CURSOR_FILE = "cursor_prefs"
 
     const val KEY_MASTER = "master_enabled"
-    const val KEY_REGION_MODE = "region_mode" // ask | full_crop | draw_rect
-    const val KEY_EDGE_SIDE = "edge_side" // left | right | both | off
-    const val KEY_EDGE_WIDTH_DP = "edge_width_dp"
-    const val KEY_HANDLE_WIDTH_DP = "handle_width_dp"
-    const val KEY_HANDLE_Y_FRAC = "handle_y_frac"
-    const val KEY_THRESHOLD = "gesture_threshold"
-    const val KEY_LONG_PRESS_MS = "long_press_ms"
+    const val KEY_PIN_OPACITY = "pin_opacity"
     const val KEY_CURSOR_ENABLED = "cursor_enabled"
     const val KEY_CURSOR_DURATION_MS = "cursor_duration_ms"
-    const val KEY_PIN_OPACITY = "pin_opacity"
+
+    // ---------- v3.0 悬浮球 ----------
+    const val KEY_BALL_X_FRAC = "ball_x_frac" // 0 = 屏幕左，1 = 屏幕右（球中心位置）
+    const val KEY_BALL_Y_FRAC = "ball_y_frac" // 0 = 屏幕顶，1 = 屏幕底（球中心位置）
+    const val KEY_LAST_SHOT_PATH = "last_shot_path"
+
+    // ---------- v3.0 剪贴板面板尺寸位置（像素，-1 = 未设置过，走默认） ----------
+    const val KEY_PANEL_W = "panel_w"
+    const val KEY_PANEL_H = "panel_h"
+    const val KEY_PANEL_X = "panel_x"
+    const val KEY_PANEL_Y = "panel_y"
 
     const val CURSOR_JSON_NAME = "cursor.json"
     const val CURSOR_JSON_TMP = "/data/local/tmp/snapcopy_cursor.json"
+
+    // ---------- 悬浮球手势动作 ----------
+    /** 悬浮球上的 7 个手势。 */
+    enum class BallGesture(val key: String, val label: String) {
+        TAP("tap", "单击"),
+        DOUBLE_TAP("double_tap", "双击"),
+        LONG_PRESS("long_press", "长按"),
+        SWIPE_UP("swipe_up", "上滑"),
+        SWIPE_DOWN("swipe_down", "下滑"),
+        SWIPE_LEFT("swipe_left", "左滑"),
+        SWIPE_RIGHT("swipe_right", "右滑")
+    }
+
+    /** 每个手势能绑定的动作。 */
+    enum class BallAction(val key: String, val label: String) {
+        FULL_COPY("full_copy", "截全屏并复制"),
+        DRAW_RECT("draw_rect", "直接画框截图"),
+        OPEN_CLIPBOARD("open_clipboard", "打开剪贴板"),
+        PIN_LAST("pin_last", "钉住上次截图"),
+        OPEN_SETTINGS("open_settings", "打开 SnapCopy 设置"),
+        NONE("none", "无操作")
+    }
+
+    private fun defaultAction(gesture: BallGesture): BallAction = when (gesture) {
+        BallGesture.TAP -> BallAction.FULL_COPY
+        BallGesture.DOUBLE_TAP -> BallAction.DRAW_RECT
+        BallGesture.LONG_PRESS -> BallAction.OPEN_CLIPBOARD
+        BallGesture.SWIPE_UP -> BallAction.OPEN_SETTINGS
+        else -> BallAction.NONE
+    }
+
+    fun ballAction(context: Context, gesture: BallGesture): BallAction {
+        val raw = prefs(context).getString("ball_action_${gesture.key}", null)
+            ?: return defaultAction(gesture)
+        return BallAction.values().firstOrNull { it.key == raw } ?: defaultAction(gesture)
+    }
+
+    fun setBallAction(context: Context, gesture: BallGesture, action: BallAction) {
+        prefs(context).edit().putString("ball_action_${gesture.key}", action.key).apply()
+    }
+
+    /** 悬浮球中心横坐标比例，默认 0.97（贴右边缘，半藏后刚好露一半）。 */
+    fun ballXFrac(context: Context): Float =
+        prefs(context).getFloat(KEY_BALL_X_FRAC, 0.97f).coerceIn(0f, 1f)
+
+    /** 悬浮球中心纵坐标比例，默认 0.35（中间偏上）。 */
+    fun ballYFrac(context: Context): Float =
+        prefs(context).getFloat(KEY_BALL_Y_FRAC, 0.35f).coerceIn(0.05f, 0.95f)
+
+    fun setBallFrac(context: Context, xFrac: Float, yFrac: Float) {
+        prefs(context).edit()
+            .putFloat(KEY_BALL_X_FRAC, xFrac.coerceIn(0f, 1f))
+            .putFloat(KEY_BALL_Y_FRAC, yFrac.coerceIn(0.05f, 0.95f))
+            .apply()
+    }
+
+    fun resetBallPosition(context: Context) {
+        prefs(context).edit()
+            .putFloat(KEY_BALL_X_FRAC, 0.97f)
+            .putFloat(KEY_BALL_Y_FRAC, 0.35f)
+            .apply()
+    }
+
+    /** 上次截屏文件的绝对路径（“钉住上次截图”用）。 */
+    fun lastShotPath(context: Context): String? =
+        prefs(context).getString(KEY_LAST_SHOT_PATH, null)
+
+    fun setLastShotPath(context: Context, path: String?) {
+        if (path == null) {
+            prefs(context).edit().remove(KEY_LAST_SHOT_PATH).apply()
+        } else {
+            prefs(context).edit().putString(KEY_LAST_SHOT_PATH, path).apply()
+        }
+    }
+
+    // ---------- 剪贴板面板尺寸位置 ----------
+    fun panelWidth(context: Context): Int = prefs(context).getInt(KEY_PANEL_W, -1)
+    fun panelHeight(context: Context): Int = prefs(context).getInt(KEY_PANEL_H, -1)
+    fun panelX(context: Context): Int = prefs(context).getInt(KEY_PANEL_X, -1)
+    fun panelY(context: Context): Int = prefs(context).getInt(KEY_PANEL_Y, -1)
+
+    fun setPanelRect(context: Context, x: Int, y: Int, width: Int, height: Int) {
+        prefs(context).edit()
+            .putInt(KEY_PANEL_X, x)
+            .putInt(KEY_PANEL_Y, y)
+            .putInt(KEY_PANEL_W, width)
+            .putInt(KEY_PANEL_H, height)
+            .apply()
+    }
+
+    fun resetPanelRect(context: Context) {
+        prefs(context).edit()
+            .remove(KEY_PANEL_X).remove(KEY_PANEL_Y)
+            .remove(KEY_PANEL_W).remove(KEY_PANEL_H)
+            .apply()
+    }
+
+    // ---------- 总开关 / 钉住透明度 ----------
 
     fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -46,68 +151,6 @@ object SnapPrefs {
 
     fun setMasterEnabled(context: Context, value: Boolean) {
         prefs(context).edit().putBoolean(KEY_MASTER, value).apply()
-    }
-
-    fun regionMode(context: Context): String =
-        prefs(context).getString(KEY_REGION_MODE, "ask") ?: "ask"
-
-    fun setRegionMode(context: Context, value: String) {
-        prefs(context).edit().putString(KEY_REGION_MODE, value).apply()
-    }
-
-    /**
-     * v2：边缘触发不再是整屏高的条，是小手柄。
-     * side：left | right | both | off（off = 关闭边缘触发，
-     * 截屏走通知栏 / 悬浮小图 / App 内按钮）。
-     * 旧的 edge_width_dp 不再用，留着不删。
-     */
-    fun edgeSide(context: Context): String =
-        prefs(context).getString(KEY_EDGE_SIDE, "both") ?: "both"
-
-    fun setEdgeSide(context: Context, value: String) {
-        prefs(context).edit().putString(KEY_EDGE_SIDE, value).apply()
-    }
-
-    /** 手柄宽度 dp，默认 8（6–16）。 */
-    fun handleWidthDp(context: Context): Int =
-        prefs(context).getInt(KEY_HANDLE_WIDTH_DP, 8)
-
-    fun setHandleWidthDp(context: Context, value: Int) {
-        prefs(context).edit().putInt(KEY_HANDLE_WIDTH_DP, value.coerceIn(6, 16)).apply()
-    }
-
-    /** 手柄高度比例（0 = 屏幕顶，1 = 屏幕底），默认 0.35（中间偏上）。 */
-    fun handleYFrac(context: Context): Float =
-        prefs(context).getFloat(KEY_HANDLE_Y_FRAC, 0.35f).coerceIn(0.05f, 0.85f)
-
-    fun setHandleYFrac(context: Context, value: Float) {
-        prefs(context).edit().putFloat(KEY_HANDLE_Y_FRAC, value.coerceIn(0.05f, 0.85f)).apply()
-    }
-
-    fun resetHandlePosition(context: Context) {
-        prefs(context).edit().putFloat(KEY_HANDLE_Y_FRAC, 0.35f).apply()
-    }
-
-    fun edgeWidthDp(context: Context): Int =
-        prefs(context).getInt(KEY_EDGE_WIDTH_DP, 24)
-
-    fun setEdgeWidthDp(context: Context, value: Int) {
-        prefs(context).edit().putInt(KEY_EDGE_WIDTH_DP, value.coerceIn(12, 48)).apply()
-    }
-
-    /** v2：0.50–0.95，默认 0.75。v1 的旧值（1.0–5.0）读到会自动夹到范围内。 */
-    fun gestureThreshold(context: Context): Float =
-        prefs(context).getFloat(KEY_THRESHOLD, 0.75f).coerceIn(0.50f, 0.95f)
-
-    fun setGestureThreshold(context: Context, value: Float) {
-        prefs(context).edit().putFloat(KEY_THRESHOLD, value.coerceIn(0.50f, 0.95f)).apply()
-    }
-
-    fun longPressMs(context: Context): Int =
-        prefs(context).getInt(KEY_LONG_PRESS_MS, 400)
-
-    fun setLongPressMs(context: Context, value: Int) {
-        prefs(context).edit().putInt(KEY_LONG_PRESS_MS, value.coerceIn(200, 800)).apply()
     }
 
     fun pinOpacity(context: Context): Float =
