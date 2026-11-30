@@ -169,6 +169,30 @@ object ScreenshotHelper {
         }
     }
 
+    /** v4.0：请无障碍服务把这段文字钉在屏幕上（无框，只有文字本身）。 */
+    fun requestPinText(context: Context, text: String) {
+        try {
+            context.sendBroadcast(
+                Intent(SnapAccessibilityService.ACTION_PIN_TEXT)
+                    .setPackage(context.packageName)
+                    .putExtra(SnapAccessibilityService.EXTRA_TEXT, text)
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    /** v4.0：请无障碍服务立即截全屏并复制——走服务截，截之前会先藏起
+     * 悬浮球 / 悬浮小图 / 钉住图，截出来的图里不会有自己的悬浮窗。 */
+    fun requestScreenshotNow(context: Context) {
+        try {
+            context.sendBroadcast(
+                Intent(SnapAccessibilityService.ACTION_SCREENSHOT_NOW)
+                    .setPackage(context.packageName)
+            )
+        } catch (_: Exception) {
+        }
+    }
+
     /** 请无障碍服务打开剪贴板 overlay。 */
     fun requestClipboardOverlay(context: Context) {
         try {
