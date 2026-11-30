@@ -8,6 +8,8 @@ import android.content.Intent
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+        // v4.0：开机就重写一份光标配置到 /data/local/tmp，免得 hook 读不到。
+        SnapPrefs.writeCursorJson(context)
         if (!SnapPrefs.isMasterEnabled(context)) return
         try {
             context.startForegroundService(Intent(context, SnapKeepAliveService::class.java))
