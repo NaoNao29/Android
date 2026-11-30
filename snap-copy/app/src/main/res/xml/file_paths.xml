@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 只给私有缓存，绝不给相册目录 -->
+    <cache-path name="shots" path="shots/" />
+    <cache-path name="history" path="clip_history/" />
+</paths>
