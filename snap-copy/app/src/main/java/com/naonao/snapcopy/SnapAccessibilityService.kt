@@ -18,12 +18,14 @@ import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
 import android.net.Uri
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -35,18 +37,8 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
-import androidx.compose.ui.platform.ComposeView
-import androidx.lifecycle.setViewTreeLifecycleOwner
-import androidx.savedstate.setViewTreeSavedStateRegistryOwner
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
-import androidx.savedstate.SavedStateRegistry
-import androidx.savedstate.SavedStateRegistryController
-import androidx.savedstate.SavedStateRegistryOwner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -77,7 +69,9 @@ import kotlin.math.sin
  *    尺寸位置存 prefs，下次打开恢复；tab 改成 11sp / 24dp 高小药丸。
  * 5. OCR 分词：OcrHelper.segmentWords（简单规则切分，不是 NLP）把结果切成词片，
  *    点一个词就复制它（toast“已复制：xxx”），多选变蓝，底栏“复制已选 (n)”/
- *    “复制全部”。缩略图 OCR 和剪贴板卡片 OCR 都走同一个 showOcrResultBitmap。
+ *    “复制全部”。v4.0 底栏还多了“全选”（全选所有词片）和“粘贴”
+ *    （把当前剪贴板内容粘到正获得焦点的输入框）。缩略图 OCR 和剪贴板
+ *    卡片 OCR 都走同一个 showOcrResultBitmap。
  * 6. 区域截图统一成一个 overlay：画完框不立刻截，框可框内拖动移位、拖边改大小、
  *    框外重画，点“复制”才截+裁+复制；“重选”清框、“取消”退出。
  *    “直接画框”（真屏上画）和“全屏后裁剪”（截图上画）是同一个实现，
@@ -99,11 +93,13 @@ class SnapAccessibilityService : AccessibilityService() {
         const val ACTION_PASTE_REQUEST = "com.naonao.snapcopy.PASTE_REQUEST"
         const val ACTION_SHOW_THUMBNAIL = "com.naonao.snapcopy.SHOW_THUMBNAIL"
         const val ACTION_PIN_IMAGE = "com.naonao.snapcopy.PIN_IMAGE"
+        const val ACTION_PIN_TEXT = "com.naonao.snapcopy.PIN_TEXT"
         const val ACTION_UNPIN_IMAGE = "com.naonao.snapcopy.UNPIN_IMAGE"
         const val ACTION_SHOW_CLIPBOARD = "com.naonao.snapcopy.SHOW_CLIPBOARD"
         const val ACTION_OCR = "com.naonao.snapcopy.OCR"
         const val ACTION_SCREENSHOT_NOW = "com.naonao.snapcopy.SCREENSHOT_NOW"
         const val EXTRA_PATH = "path"
+        const val EXTRA_TEXT = "text"
 
         fun setOverlayEnabled(context: Context, enabled: Boolean) {
             context.sendBroadcast(
@@ -129,17 +125,27 @@ class SnapAccessibilityService : AccessibilityService() {
     private var ballParams: WindowManager.LayoutParams? = null
     private var ballHalfHidden = false
     private var ballIdleRunnable: Runnable? = null
+    // v4.0：球的半藏/唤醒动画句柄（新动画开始前先取消旧的，免得两个抢位置）。
+    private var ballHideAnimator: ValueAnimator? = null
+    private var ballWakeAnimator: ValueAnimator? = null
 
     // Snapper 3 式悬浮层（关总开关也不影响已钉住的图）
     private var thumbnailView: View? = null
     private var thumbnailDismissRunnable: Runnable? = null
     private var thumbnailClosing = false
+    // v4.0 钉住：无框，只有内容本身（图或文字）+ 选中时才出现的角手柄和 ✕。
     private var pinView: View? = null
-    private var pinImageView: ImageView? = null
+    private var pinParams: WindowManager.LayoutParams? = null
+    private var pinContent: View? = null
+    private var pinCloseBtn: View? = null
+    private var pinHandles = mutableListOf<View>()
+    private var pinSelected = false
+    private var pinAspect = 1f
+    private var pinIsText = false
+    private var pinContentW = 0
+    private var pinContentH = 0
     private var cropOverlay: View? = null
     private var clipboardWrapper: View? = null
-    private var clipboardComposeView: ComposeView? = null
-    private var clipboardLifecycleOwner: OverlayLifecycleOwner? = null
     private var clipboardClosing = false
     private var ocrResultView: View? = null
     // 30 秒超时自动移除的保护（裁剪 / OCR）
@@ -156,6 +162,9 @@ class SnapAccessibilityService : AccessibilityService() {
                 }
                 ACTION_PIN_IMAGE -> intent.getStringExtra(EXTRA_PATH)?.let {
                     pinImage(File(it))
+                }
+                ACTION_PIN_TEXT -> intent.getStringExtra(EXTRA_TEXT)?.let {
+                    pinText(it)
                 }
                 ACTION_UNPIN_IMAGE -> closePin()
                 ACTION_SHOW_CLIPBOARD -> showClipboardOverlay()
@@ -175,6 +184,7 @@ class SnapAccessibilityService : AccessibilityService() {
             addAction(ACTION_PASTE_REQUEST)
             addAction(ACTION_SHOW_THUMBNAIL)
             addAction(ACTION_PIN_IMAGE)
+            addAction(ACTION_PIN_TEXT)
             addAction(ACTION_UNPIN_IMAGE)
             addAction(ACTION_SHOW_CLIPBOARD)
             addAction(ACTION_OCR)
@@ -259,6 +269,29 @@ class SnapAccessibilityService : AccessibilityService() {
                 or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             android.graphics.PixelFormat.TRANSLUCENT
         ).apply { this.gravity = gravity }
+    }
+
+    /**
+     * v4.0 全屏 overlay 参数：显式整屏宽高、左上角 0,0，
+     * 加 FLAG_LAYOUT_INSET_DECOR，盖住状态栏那一块。
+     * 裁剪 overlay 用它，框选范围才能到屏幕最顶上（y=0）；
+     * 之前 MATCH_PARENT 的窗口会被系统 inset 挡住状态栏区域。
+     */
+    private fun fullScreenOverlayParams(): WindowManager.LayoutParams {
+        return WindowManager.LayoutParams(
+            screenWidthPx(),
+            screenHeightPx(),
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                or WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR,
+            android.graphics.PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+        }
     }
 
     // ---------- 操作层动画（v3.0 item 7：只动这 6 个 overlay） ----------
@@ -383,6 +416,10 @@ class SnapAccessibilityService : AccessibilityService() {
     private fun removeBall() {
         ballIdleRunnable?.let { mainHandler.removeCallbacks(it) }
         ballIdleRunnable = null
+        ballHideAnimator?.cancel()
+        ballWakeAnimator?.cancel()
+        ballHideAnimator = null
+        ballWakeAnimator = null
         ballView?.let { safeRemoveView(it) }
         ballView = null
         ballParams = null
@@ -398,15 +435,26 @@ class SnapAccessibilityService : AccessibilityService() {
         mainHandler.postDelayed(r, 3000)
     }
 
+    /**
+     * v4.0 半藏重写：位置动画必须改窗口的 LayoutParams.x（updateViewLayout），
+     * 不能只改 view 的 translation——translation 不动 overlay 窗口的触摸区，
+     * 球看起来挪了、手指点的位置还是原地。
+     * v3 的教训：动画每帧都调了 updateViewLayout，但动画结束没有强制一次
+     * 最终位置，个别机型上最后一帧被吞，球就“只降了透明度、没往外藏”。
+     * 这里动画结束时再强制写一次最终 x + alpha + updateViewLayout。
+     */
     private fun hideBallHalf() {
         val view = ballView ?: return
         val params = ballParams ?: return
         if (ballHalfHidden) return
+        ballHideAnimator?.cancel()
+        ballWakeAnimator?.cancel()
         val size = ballSizePx()
         val centerX = params.x + size / 2f
         val targetX = if (centerX < screenWidthPx() / 2f) -size / 2 else screenWidthPx() - size / 2
         val startX = params.x
         val startAlpha = view.alpha
+        ballHalfHidden = true
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 400
             addUpdateListener {
@@ -418,43 +466,91 @@ class SnapAccessibilityService : AccessibilityService() {
                 } catch (_: Exception) {
                 }
             }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    // 强制最终位置：哪怕中间有帧被吞，结束时也一定藏到位。
+                    params.x = targetX
+                    view.alpha = 0.4f
+                    try {
+                        windowManager.updateViewLayout(view, params)
+                    } catch (_: Exception) {
+                    }
+                    ballHideAnimator = null
+                }
+            })
         }
+        ballHideAnimator = anim
         anim.start()
-        ballHalfHidden = true
     }
 
     /**
-     * 球被手指碰到时立刻唤醒：半藏时直接回到屏内整颗 + 透明度回 100%，
-     * 不播动画——因为拖动要从手指按下的位置开始跟手，动画会和拖动抢位置。
+     * v4.0 唤醒：半藏时不再瞬间跳回屏内，改成 200ms 滑回整颗 + 透明度回 100%。
+     * 返回唤醒后的目标 x（prefs 里存的位置），供手指按下的拖动计算用——
+     * 拖动要从“球要去的位置”开始算，动画和拖动才不会抢位置。
+     * 动画进行中手指一动就取消动画，拖动接管。
      */
-    private fun wakeBallInstant() {
-        val view = ballView ?: return
-        val params = ballParams ?: return
+    private fun wakeBallAnimated(): Int {
+        val view = ballView ?: return 0
+        val params = ballParams ?: return 0
         ballIdleRunnable?.let { mainHandler.removeCallbacks(it) }
         ballIdleRunnable = null
-        if (ballHalfHidden) {
-            val (homeX, _) = ballHomeXY()
-            params.x = homeX
-            view.alpha = 1f
-            try {
-                windowManager.updateViewLayout(view, params)
-            } catch (_: Exception) {
-            }
-            ballHalfHidden = false
+        val (homeX, _) = ballHomeXY()
+        if (!ballHalfHidden) {
+            scheduleBallIdle()
+            return params.x
         }
+        ballHideAnimator?.cancel()
+        ballWakeAnimator?.cancel()
+        val startX = params.x
+        val startAlpha = view.alpha
+        ballHalfHidden = false
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 200
+            addUpdateListener {
+                val t = it.animatedValue as Float
+                params.x = (startX + (homeX - startX) * t).toInt()
+                view.alpha = startAlpha + (1f - startAlpha) * t
+                try {
+                    windowManager.updateViewLayout(view, params)
+                } catch (_: Exception) {
+                }
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    params.x = homeX
+                    view.alpha = 1f
+                    try {
+                        windowManager.updateViewLayout(view, params)
+                    } catch (_: Exception) {
+                    }
+                    ballWakeAnimator = null
+                }
+            })
+        }
+        ballWakeAnimator = anim
+        anim.start()
         scheduleBallIdle()
+        return homeX
     }
 
     /**
-     * 球上手势识别（v3.0 item 2，全部在球自己身上判，不靠系统手势库）：
-     * - 点按：UP 在 200ms 内、移动 <10dp。单击要等 300ms 看有没有第二下，
-     *   有就是双击（取消单击），没有才发单击——所以单击动作会晚 300ms 触发。
-     * - 长按：400ms 不动就触发（震一下），松手不再发点按/滑动。
-     * - 滑动：松手时位移 >60dp、总时长 <500ms、平均速度 >0.8dp/ms，
-     *   按主导方向发上/下/左/右滑；滑动不发点按。
-     * - 拖动：慢慢移（>10dp）就是拖球，手指走到哪球跟到哪，松手停哪是哪；
-     *   慢拖后松手（时长 >500ms 或速度不够）不发滑动，只保存位置。
-     *   拖和滑就靠“时长 + 平均速度”这一条线分开，不是凭感觉。
+     * v4.0 球上手势仲裁重写（v3 的毛病：滑动时球也被拖走了位置）。
+     *
+     * 核心改动：手指按住期间绝不直接改窗口位置。
+     * - MOVE 只记录、不动窗口：球最多跟一个 0.5 倍的橡皮筋 translation
+     *   （纯视觉反馈，窗口位置和触摸区都不动）。
+     * - UP 时才定性：
+     *   · 时长 <500ms 且位移 >60dp 且平均速度 >0.35dp/ms → 快甩 = 滑动：
+     *     发滑动动作，translation 用 Overshoot 弹簧弹回 0，窗口位置纹丝不动。
+     *   · 慢拖（持续 >250ms 且平均速度 <0.35dp/ms）→ 拖动确认：
+     *     MOVE 里一旦确认就改成窗口跟手（translation 清零、窗口位置连续
+     *     接到当前视觉位置），松手停哪是哪，位置存 prefs。
+     *   · 其余“动过但既不是快甩也不是确认拖动”的 → 按拖动收尾：
+     *     松手时把窗口移到手指位置并存 prefs。
+     *   · 没动过、<200ms → 点按（等 300ms 看双击）。
+     *   · 400ms 不动 → 长按（震一下，发长按动作）。
+     * - “长按后拖动”模式：球只在长按 400ms 抓住后才跟手；没抓住之前
+     *   快甩永远不移球；抓住后松手没动 → 发长按动作，动了 → 只移动不发动作。
      */
     private inner class BallTouchListener(
         private val view: View,
@@ -467,67 +563,192 @@ class SnapAccessibilityService : AccessibilityService() {
         private var downTime = 0L
         private var moved = false
         private var longPressFired = false
+        private var dragConfirmed = false
         private var lastTapUpTime = 0L
         private var pendingSingleTap: Runnable? = null
+        private var springBackAnimator: ValueAnimator? = null
         private val density = resources.displayMetrics.density
 
         private val longPressRunnable = Runnable {
             if (moved || longPressFired) return@Runnable
             longPressFired = true
             view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            runBallAction(
-                SnapPrefs.ballAction(
-                    this@SnapAccessibilityService, SnapPrefs.BallGesture.LONG_PRESS
+            // 长按后拖动模式：长按只是“抓住球”，不发长按动作；
+            // 松手时没动才发动作，动了就只移动。
+            if (SnapPrefs.ballMoveMode(this@SnapAccessibilityService) ==
+                SnapPrefs.BallMoveMode.DIRECT
+            ) {
+                runBallAction(
+                    SnapPrefs.ballAction(
+                        this@SnapAccessibilityService, SnapPrefs.BallGesture.LONG_PRESS
+                    )
                 )
-            )
+            } else {
+                // 抓住的视觉提示：球微微放大一下
+                view.animate().scaleX(1.15f).scaleY(1.15f).setDuration(120).start()
+            }
             scheduleBallIdle()
         }
 
+        /** 滑动后把球的视觉位移（translation）弹簧弹回 0，窗口位置不动。 */
+        private fun springTranslationBack() {
+            springBackAnimator?.cancel()
+            val startX = view.translationX
+            val startY = view.translationY
+            if (startX == 0f && startY == 0f) return
+            val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 250
+                interpolator = OvershootInterpolator(1.4f)
+                addUpdateListener {
+                    val t = it.animatedValue as Float
+                    view.translationX = startX * (1f - t)
+                    view.translationY = startY * (1f - t)
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        view.translationX = 0f
+                        view.translationY = 0f
+                        springBackAnimator = null
+                    }
+                })
+            }
+            springBackAnimator = anim
+            anim.start()
+        }
+
+        /** 慢拖确认：窗口位置连续接到当前视觉位置，之后 MOVE 直接改窗口。 */
+        private fun confirmDrag(currentRawX: Float, currentRawY: Float) {
+            dragConfirmed = true
+            // 当前视觉位置 = 窗口位置 + translation；把窗口挪到视觉位置，
+            // translation 清零，视觉上不跳，之后手指 1:1 跟手。
+            params.x = (params.x + view.translationX).toInt()
+            params.y = (params.y + view.translationY).toInt()
+            view.translationX = 0f
+            view.translationY = 0f
+            downRawX = currentRawX
+            downRawY = currentRawY
+            downParamsX = params.x
+            downParamsY = params.y
+            try {
+                windowManager.updateViewLayout(view, params)
+            } catch (_: Exception) {
+            }
+        }
+
         override fun onTouch(v: View, event: MotionEvent): Boolean {
+            val moveMode = SnapPrefs.ballMoveMode(this@SnapAccessibilityService)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    wakeBallInstant()
+                    // 半藏时唤醒动画回屏内；拖动基准按唤醒目标位置算，
+                    // 动画进行中一动就取消动画，拖动接管，不抢位置。
+                    val wakeTargetX = wakeBallAnimated()
                     downRawX = event.rawX
                     downRawY = event.rawY
-                    downParamsX = params.x
+                    // 拖动基准按唤醒目标位置算（半藏时就是回屏内的位置）
+                    downParamsX = wakeTargetX
                     downParamsY = params.y
                     downTime = SystemClock.uptimeMillis()
                     moved = false
                     longPressFired = false
+                    dragConfirmed = false
+                    springBackAnimator?.cancel()
+                    view.translationX = 0f
+                    view.translationY = 0f
                     mainHandler.postDelayed(longPressRunnable, 400)
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = event.rawX - downRawX
                     val dy = event.rawY - downRawY
+                    val elapsed = SystemClock.uptimeMillis() - downTime
                     if (!moved && (abs(dx) > 10f * density || abs(dy) > 10f * density)) {
                         moved = true
                         mainHandler.removeCallbacks(longPressRunnable)
                         pendingSingleTap?.let { mainHandler.removeCallbacks(it) }
                         pendingSingleTap = null
                     }
-                    if (moved) {
-                        params.x = (downParamsX + dx).toInt()
+                    if (!moved) return true
+                    // 唤醒动画进行中、手指一动就取消，拖动接管；同时把拖动
+                    // 基准重定到窗口当前实际位置（动画可能还没播完），不跳。
+                    if (ballWakeAnimator != null) {
+                        ballWakeAnimator?.cancel()
+                        ballWakeAnimator = null
+                        downParamsX = params.x
+                        downParamsY = params.y
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        view.translationX = 0f
+                        view.translationY = 0f
+                    }
+                    if (moveMode == SnapPrefs.BallMoveMode.LONG_PRESS) {
+                        // 没抓住之前不移球；抓住后窗口直接跟手
+                        if (longPressFired) {
+                            if (!dragConfirmed) {
+                                dragConfirmed = true
+                                view.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                            }
+                            params.x = (downParamsX + dx).toInt()
+                                .coerceIn(-ballSizePx() / 2, screenWidthPx() - ballSizePx() / 2)
+                            params.y = (downParamsY + dy).toInt()
+                                .coerceIn(0, screenHeightPx() - ballSizePx())
+                            try {
+                                windowManager.updateViewLayout(view, params)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        return true
+                    }
+                    // 直接拖动模式：先确认是不是慢拖
+                    if (!dragConfirmed) {
+                        val distDp = kotlin.math.hypot(dx / density, dy / density)
+                        val velocity = if (elapsed > 0) distDp / elapsed else 0f
+                        if (elapsed >= 250 && velocity < 0.35f) {
+                            confirmDrag(event.rawX, event.rawY)
+                            return true
+                        }
+                    }
+                    if (dragConfirmed) {
+                        // 已确认拖动：窗口 1:1 跟手
+                        params.x = (downParamsX + (event.rawX - downRawX)).toInt()
                             .coerceIn(-ballSizePx() / 2, screenWidthPx() - ballSizePx() / 2)
-                        params.y = (downParamsY + dy).toInt()
+                        params.y = (downParamsY + (event.rawY - downRawY)).toInt()
                             .coerceIn(0, screenHeightPx() - ballSizePx())
                         try {
                             windowManager.updateViewLayout(view, params)
                         } catch (_: Exception) {
                         }
+                    } else {
+                        // 还没确认：只给 0.5 倍橡皮筋视觉反馈，窗口不动
+                        val cap = 48f * density
+                        view.translationX = (dx * 0.5f).coerceIn(-cap, cap)
+                        view.translationY = (dy * 0.5f).coerceIn(-cap, cap)
                     }
                     return true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(longPressRunnable)
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
                     val upTime = SystemClock.uptimeMillis()
                     val duration = upTime - downTime
                     val dxDp = (event.rawX - downRawX) / density
                     val dyDp = (event.rawY - downRawY) / density
                     val distDp = kotlin.math.hypot(dxDp, dyDp)
-                    if (event.actionMasked == MotionEvent.ACTION_UP && !longPressFired) {
-                        if (!moved && duration < 200) {
+                    val velocity = if (duration > 0) distDp / duration else 0f
+                    if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        if (longPressFired) {
+                            if (moveMode == SnapPrefs.BallMoveMode.LONG_PRESS && !moved) {
+                                // 长按后拖动模式：抓住后没动，松手才发长按动作
+                                runBallAction(
+                                    SnapPrefs.ballAction(
+                                        this@SnapAccessibilityService,
+                                        SnapPrefs.BallGesture.LONG_PRESS
+                                    )
+                                )
+                            }
+                            // 直接拖动模式：长按动作在 400ms 时已经发了，这里不再发
+                        } else if (!moved && duration < 200) {
                             // 点按：看 300ms 内有没有第二下
+                            springTranslationBack()
                             if (upTime - lastTapUpTime < 300) {
                                 pendingSingleTap?.let { mainHandler.removeCallbacks(it) }
                                 pendingSingleTap = null
@@ -552,10 +773,10 @@ class SnapAccessibilityService : AccessibilityService() {
                                 pendingSingleTap = r
                                 mainHandler.postDelayed(r, 300)
                             }
-                        } else if (moved && distDp > 60f && duration < 500 &&
-                            duration > 0 && distDp / duration > 0.8f
+                        } else if (moved && !dragConfirmed &&
+                            duration < 500 && distDp > 60f && velocity > 0.35f
                         ) {
-                            // 快甩才是滑动：按主导方向发一个
+                            // 快甩才是滑动：按主导方向发一个，球弹回原位、位置不动
                             val gesture = if (abs(dxDp) > abs(dyDp)) {
                                 if (dxDp > 0) SnapPrefs.BallGesture.SWIPE_RIGHT
                                 else SnapPrefs.BallGesture.SWIPE_LEFT
@@ -563,13 +784,34 @@ class SnapAccessibilityService : AccessibilityService() {
                                 if (dyDp > 0) SnapPrefs.BallGesture.SWIPE_DOWN
                                 else SnapPrefs.BallGesture.SWIPE_UP
                             }
+                            springTranslationBack()
                             runBallAction(
                                 SnapPrefs.ballAction(this@SnapAccessibilityService, gesture)
                             )
+                        } else if (moved) {
+                            // 拖动收尾：没确认过拖动的话，松手时把窗口移到手指位置
+                            if (!dragConfirmed) {
+                                params.x = (downParamsX + (event.rawX - downRawX)).toInt()
+                                    .coerceIn(-ballSizePx() / 2, screenWidthPx() - ballSizePx() / 2)
+                                params.y = (downParamsY + (event.rawY - downRawY)).toInt()
+                                    .coerceIn(0, screenHeightPx() - ballSizePx())
+                                try {
+                                    windowManager.updateViewLayout(view, params)
+                                } catch (_: Exception) {
+                                }
+                                view.translationX = 0f
+                                view.translationY = 0f
+                            }
                         }
+                    } else {
+                        // CANCEL：视觉位移弹回，不发任何动作
+                        springTranslationBack()
                     }
-                    // 松手停哪是哪：位置存 prefs（按球中心比例存，换横竖屏也不跑偏）
-                    if (moved) {
+                    // 松手停哪是哪：位置存 prefs（按球中心比例存，换横竖屏也不跑偏）。
+                    // 滑动不存（窗口根本没动过）；点按/长按不动也不存。
+                    if (moved && (dragConfirmed ||
+                            !(duration < 500 && distDp > 60f && velocity > 0.35f))
+                    ) {
                         val centerX = (params.x + ballSizePx() / 2f).coerceIn(0f, screenWidthPx().toFloat())
                         val centerY = (params.y + ballSizePx() / 2f).coerceIn(0f, screenHeightPx().toFloat())
                         SnapPrefs.setBallFrac(
@@ -610,25 +852,122 @@ class SnapAccessibilityService : AccessibilityService() {
                 } catch (_: Exception) {
                 }
             }
+            // v4.0：对当前获得焦点的输入框操作
+            SnapPrefs.BallAction.SELECT_ALL -> performSelectAll()
+            SnapPrefs.BallAction.COPY -> performCopy()
+            SnapPrefs.BallAction.PASTE -> performPaste()
             SnapPrefs.BallAction.NONE -> { /* 无操作 */ }
         }
     }
 
+    /** 当前获得焦点的可编辑输入框（没有就返回 null）。 */
+    private fun focusedEditable(): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        return root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: findEditableFocused(root)
+    }
+
+    /**
+     * 全选：API 里根本没有 ACTION_SELECT_ALL 这个动作（API 35 的
+     * AccessibilityNodeInfo / AccessibilityAction 里都没有它），
+     * 所以直接用 ACTION_SET_SELECTION 选满全程（0..全文长度）。
+     */
+    private fun performSelectAll() {
+        val node = focusedEditable()
+        if (node == null) {
+            Toast.makeText(this, "先点一下输入框", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val text = node.text?.toString() ?: ""
+        val ok = node.performAction(
+            AccessibilityNodeInfo.ACTION_SET_SELECTION,
+            Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, text.length)
+            }
+        )
+        Toast.makeText(
+            this,
+            if (ok) "已全选" else "全选失败：这个输入框不支持",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    /** 复制当前选中内容（没选中就复制不了，会提示）。 */
+    private fun performCopy() {
+        val node = focusedEditable()
+        if (node == null) {
+            Toast.makeText(this, "先点一下输入框", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val ok = node.performAction(AccessibilityNodeInfo.ACTION_COPY)
+        Toast.makeText(
+            this,
+            if (ok) "已复制" else "复制失败：先选中要复制的文字",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
     // ---------- 截屏（全程不启动 Activity） ----------
+
+    /**
+     * v4.0：截屏前把我们自己的悬浮层全部藏起来（设 INVISIBLE，不移除窗口），
+     * 否则悬浮球、悬浮小图、钉住的图、剪贴板面板都会被一起截进图里。
+     * 返回当时可见、被藏起来的 view 列表，拍完按原样恢复。
+     */
+    private fun hideOverlaysForCapture(): List<View> {
+        val hidden = mutableListOf<View>()
+        for (v in listOfNotNull(
+            ballView, thumbnailView, pinView, clipboardWrapper, cropOverlay, ocrResultView
+        )) {
+            if (v.visibility == View.VISIBLE) {
+                v.visibility = View.INVISIBLE
+                hidden.add(v)
+            }
+        }
+        return hidden
+    }
+
+    private fun restoreOverlays(hidden: List<View>) {
+        for (v in hidden) {
+            try {
+                v.visibility = View.VISIBLE
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * 藏起全部悬浮层 → 等 250ms（等一帧，确保画面里没我们了）→ root 截屏
+     * → 恢复悬浮层 → 回调（主线程）。excludeFromRestore 指定的 view
+     * 拍完不恢复（比如确认复制后马上要关掉的裁剪 overlay）。
+     */
+    private fun captureScreenshotHidden(
+        excludeFromRestore: View? = null,
+        onDone: (File?) -> Unit
+    ) {
+        val hidden = hideOverlaysForCapture()
+        mainHandler.postDelayed({
+            Thread {
+                val file = ScreenshotHelper.takeScreenshot(this)
+                mainHandler.post {
+                    restoreOverlays(hidden.filter { it !== excludeFromRestore })
+                    onDone(file)
+                }
+            }.start()
+        }, 250)
+    }
 
     /** 默认路径：root 截完直接复制 + 出悬浮小图，当前 App 不被打断。 */
     private fun doScreenshotAndCopy() {
-        Thread {
-            val file = ScreenshotHelper.takeScreenshot(this)
-            mainHandler.post {
-                if (file == null) {
-                    Toast.makeText(this, "截屏失败，请检查 root 权限", Toast.LENGTH_SHORT).show()
-                } else {
-                    ScreenshotHelper.copyImageToClipboard(this, file)
-                    showFloatingThumbnail(file)
-                }
+        captureScreenshotHidden { file ->
+            if (file == null) {
+                Toast.makeText(this, "截屏失败，请检查 root 权限", Toast.LENGTH_SHORT).show()
+            } else {
+                ScreenshotHelper.copyImageToClipboard(this, file)
+                showFloatingThumbnail(file)
             }
-        }.start()
+        }
     }
 
     // ---------- Snapper 3 式悬浮小图（v3.0 item 3：紧凑重做） ----------
@@ -654,6 +993,29 @@ class SnapAccessibilityService : AccessibilityService() {
             setTextColor(Color.WHITE)
             setBackgroundColor(0xFF3A3A3C.toInt())
             setPadding(dp(8), dp(2), dp(8), dp(2))
+            setOnClickListener { onClick() }
+        }
+    }
+
+    /** v4.0 小圆角药丸按钮（裁剪底栏用）：36dp 高、12sp、18dp 圆角。 */
+    private fun pillButton(label: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 12f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            minHeight = 0
+            minimumHeight = 0
+            val bg = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xFF3A3A3C.toInt())
+                cornerRadius = dp(18).toFloat()
+            }
+            background = bg
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+                marginStart = dp(4)
+                marginEnd = dp(4)
+            }
             setOnClickListener { onClick() }
         }
     }
@@ -936,8 +1298,17 @@ class SnapAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ---------- 钉住：跨 App 一直悬在屏幕上的图 ----------
+    // ---------- 钉住：跨 App 一直悬在屏幕上的图（v4.0：无框重写） ----------
 
+    /**
+     * v4.0 钉住重写：只要内容本身（图或文字），没有框、没有背景卡、
+     * 没有标题栏、没有透明度条。
+     * - 单指拖内容 = 移动；点一下 = 显示/隐藏角手柄 + ✕；双击 = 关闭。
+     * - 双指捏合缩放（ScaleGestureDetector）；四个角拖着改大小
+     *   （24dp 触点，平时隐藏，点一下内容才出现；图片按比例改，
+     *   文字只改宽、高度自适应换行）。
+     * - 透明度仍按存着的 pinOpacity 画，不再给 UI 调。
+     */
     fun pinImage(file: File) {
         closePin()
         Thread {
@@ -947,105 +1318,300 @@ class SnapAccessibilityService : AccessibilityService() {
                     Toast.makeText(this, "钉住失败", Toast.LENGTH_SHORT).show()
                     return@post
                 }
-                val container = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    val bg = android.graphics.drawable.GradientDrawable().apply {
-                        setColor(0xE61E1E1E.toInt())
-                        cornerRadius = dp(20).toFloat()
-                    }
-                    background = bg
-                    setPadding(dp(6), dp(6), dp(6), dp(6))
-                }
-                val header = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-                val label = TextView(this).apply {
-                    text = "已钉住"
-                    textSize = 13f
-                    setTextColor(Color.WHITE)
-                    setPadding(dp(4), 0, dp(8), 0)
-                }
-                val opacityBar = SeekBar(this).apply {
-                    max = 100
-                    progress = (SnapPrefs.pinOpacity(this@SnapAccessibilityService) * 100).toInt()
-                    layoutParams = LinearLayout.LayoutParams(dp(110), ViewGroup.LayoutParams.WRAP_CONTENT)
-                }
-                val closeBtn = smallButton("✕") { closePin() }
-                header.addView(label)
-                header.addView(opacityBar)
-                header.addView(closeBtn)
+                val aspect = bitmap.width.toFloat() / bitmap.height
+                val w = min(dp(320), (screenWidthPx() * 0.8f).toInt())
+                var h = (w / aspect).toInt()
+                    .coerceIn(dp(120), (screenHeightPx() * 0.7f).toInt())
                 val image = ImageView(this).apply {
                     setImageBitmap(bitmap)
                     scaleType = ImageView.ScaleType.FIT_CENTER
-                    adjustViewBounds = true
-                    maxWidth = dp(320)
-                    maxHeight = dp(480)
                     alpha = SnapPrefs.pinOpacity(this@SnapAccessibilityService)
                 }
-                pinImageView = image
-                opacityBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(
-                        seekBar: SeekBar?, progress: Int, fromUser: Boolean
-                    ) {
-                        val alpha = (progress / 100f).coerceIn(0.3f, 1.0f)
-                        image.alpha = alpha
-                        if (fromUser) SnapPrefs.setPinOpacity(this@SnapAccessibilityService, alpha)
-                    }
-
-                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                    override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-                })
-                container.addView(header)
-                container.addView(image)
-                val params = overlayParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP or Gravity.START
-                ).apply {
-                    x = dp(32)
-                    y = dp(200)
-                }
-                // 拖 header 移动整张钉住的图
-                var downRawX = 0f
-                var downRawY = 0f
-                header.setOnTouchListener { _, event ->
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            downRawX = event.rawX
-                            downRawY = event.rawY
-                            true
-                        }
-                        MotionEvent.ACTION_MOVE -> {
-                            params.x = (params.x + (event.rawX - downRawX)).toInt()
-                            params.y = (params.y + (event.rawY - downRawY)).toInt()
-                            try {
-                                windowManager.updateViewLayout(container, params)
-                            } catch (_: Exception) {
-                            }
-                            downRawX = event.rawX
-                            downRawY = event.rawY
-                            true
-                        }
-                        else -> true
-                    }
-                }
-                try {
-                    windowManager.addView(container, params)
-                    pinView = container
-                    animateAppear(container)
-                    Toast.makeText(this, "已钉住，点 ✕ 取消", Toast.LENGTH_SHORT).show()
-                } catch (_: Exception) {
-                    bitmap.recycle()
-                }
+                showPin(image, w, h, aspect, isText = false)
             }
         }.start()
+    }
+
+    /** v4.0：钉一段文字——同样无框，只有文字本身（白字 + 黑色阴影保证可读）。 */
+    fun pinText(text: String) {
+        closePin()
+        val tv = TextView(this).apply {
+            this.text = text
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setShadowLayer(6f, 0f, 2f, Color.BLACK)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        val w = min(dp(320), (screenWidthPx() * 0.8f).toInt())
+        showPin(tv, w, ViewGroup.LayoutParams.WRAP_CONTENT, 1f, isText = true)
+    }
+
+    private fun showPin(content: View, contentW: Int, contentH: Int, aspect: Float, isText: Boolean) {
+        // 根布局完全透明：没有背景、没有卡片，窗口大小就是内容大小。
+        val root = FrameLayout(this)
+        val params = overlayParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.START
+        ).apply {
+            x = dp(32)
+            y = dp(200)
+        }
+        pinAspect = aspect
+        pinIsText = isText
+        pinContentW = contentW
+        pinContentH = contentH
+        pinSelected = false
+        content.layoutParams = FrameLayout.LayoutParams(contentW, contentH)
+        root.addView(content)
+
+        // 四个角的改大小手柄：24dp 触点、中间 8dp 小白点，平时隐藏
+        pinHandles = mutableListOf()
+        fun addPinCornerHandle(gravity: Int, adjustLeft: Boolean, adjustTop: Boolean) {
+            val handle = FrameLayout(this).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24)).apply {
+                    this.gravity = gravity
+                }
+                visibility = View.GONE
+            }
+            val dot = View(this).apply {
+                val bg = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(0xCCFFFFFF.toInt())
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                }
+                background = bg
+                layoutParams = FrameLayout.LayoutParams(dp(8), dp(8)).apply {
+                    this.gravity = Gravity.CENTER
+                }
+            }
+            handle.addView(dot)
+            var downX = 0f
+            var downY = 0f
+            var startW = 0
+            var startH = 0
+            var startX = 0
+            var startY = 0
+            handle.setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = event.rawX
+                        downY = event.rawY
+                        startW = pinContentW
+                        startH = pinContentH
+                        startX = params.x
+                        startY = params.y
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.rawX - downX).toInt()
+                        val dy = (event.rawY - downY).toInt()
+                        var newW = if (adjustLeft) startW - dx else startW + dx
+                        var newH = if (adjustTop) startH - dy else startH + dy
+                        if (!pinIsText) newH = (newW / pinAspect).toInt()
+                        applyPinSize(newW, newH)
+                        // 左/上角改大小时，对角要留在原地：窗口跟着挪
+                        if (adjustLeft) {
+                            params.x = (startX + (startW - pinContentW))
+                                .coerceIn(0, max(0, screenWidthPx() - pinContentW))
+                        }
+                        if (adjustTop) {
+                            params.y = (startY + (startH - pinContentH))
+                                .coerceIn(0, max(0, screenHeightPx() - pinContentH))
+                        }
+                        try {
+                            windowManager.updateViewLayout(root, params)
+                        } catch (_: Exception) {
+                        }
+                        true
+                    }
+                    else -> true
+                }
+            }
+            root.addView(handle)
+            pinHandles.add(handle)
+        }
+        addPinCornerHandle(Gravity.TOP or Gravity.START, adjustLeft = true, adjustTop = true)
+        addPinCornerHandle(Gravity.TOP or Gravity.END, adjustLeft = false, adjustTop = true)
+        addPinCornerHandle(Gravity.BOTTOM or Gravity.START, adjustLeft = true, adjustTop = false)
+        addPinCornerHandle(Gravity.BOTTOM or Gravity.END, adjustLeft = false, adjustTop = false)
+
+        // ✕ 关闭按钮：28dp 小圆，平时隐藏，和角手柄一起出现
+        val closeBtn = Button(this).apply {
+            text = "✕"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            val bg = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xCC1E1E1E.toInt())
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+            }
+            background = bg
+            layoutParams = FrameLayout.LayoutParams(dp(28), dp(28)).apply {
+                gravity = Gravity.TOP or Gravity.END
+                topMargin = dp(2)
+                marginEnd = dp(2)
+            }
+            visibility = View.GONE
+            setOnClickListener { closePin() }
+        }
+        root.addView(closeBtn)
+        pinCloseBtn = closeBtn
+
+        // 内容上的手势：单指拖动移位、点按开关手柄、双击关闭、双指捏合缩放
+        val scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                private var startW = 0
+                private var startH = 0
+                private var curScale = 1f
+
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    startW = pinContentW
+                    startH = pinContentH
+                    curScale = 1f
+                    return true
+                }
+
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    curScale *= detector.scaleFactor
+                    applyPinSize(
+                        (startW * curScale).toInt(),
+                        (startH * curScale).toInt()
+                    )
+                    try {
+                        windowManager.updateViewLayout(root, params)
+                    } catch (_: Exception) {
+                    }
+                    return true
+                }
+            }
+        )
+        var downRawX = 0f
+        var downRawY = 0f
+        var downParamsX = 0
+        var downParamsY = 0
+        var downTime = 0L
+        var moved = false
+        var lastTapUp = 0L
+        var pendingSingleTap: Runnable? = null
+        content.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            if (scaleDetector.isInProgress) return@setOnTouchListener true
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    downParamsX = params.x
+                    downParamsY = params.y
+                    downTime = System.currentTimeMillis()
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (abs(dx) > dp(10) || abs(dy) > dp(10)) moved = true
+                    if (moved) {
+                        params.x = (downParamsX + dx).toInt()
+                        params.y = (downParamsY + dy).toInt()
+                        try {
+                            windowManager.updateViewLayout(root, params)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved && System.currentTimeMillis() - downTime < 200) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapUp < 300) {
+                            pendingSingleTap?.let { mainHandler.removeCallbacks(it) }
+                            pendingSingleTap = null
+                            lastTapUp = 0L
+                            closePin()
+                        } else {
+                            lastTapUp = now
+                            val r = Runnable {
+                                pendingSingleTap = null
+                                togglePinSelection()
+                            }
+                            pendingSingleTap = r
+                            mainHandler.postDelayed(r, 300)
+                        }
+                    }
+                    true
+                }
+                else -> true
+            }
+        }
+
+        try {
+            windowManager.addView(root, params)
+            pinView = root
+            pinParams = params
+            pinContent = content
+            animateAppear(root)
+            Toast.makeText(this, "已钉住，点一下显示手柄，双击关闭", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 点一下内容：显示/隐藏角手柄 + ✕。 */
+    private fun togglePinSelection() {
+        pinSelected = !pinSelected
+        val visibility = if (pinSelected) View.VISIBLE else View.GONE
+        pinHandles.forEach { it.visibility = visibility }
+        pinCloseBtn?.visibility = visibility
+    }
+
+    /** 按比例改钉住内容的大小（图片按比例，文字只改宽、高度自适应）。 */
+    private fun applyPinSize(newW: Int, newH: Int) {
+        val params = pinParams ?: return
+        val content = pinContent ?: return
+        val minSize = dp(120)
+        val maxW = (screenWidthPx() * 0.95f).toInt()
+        val maxH = (screenHeightPx() * 0.8f).toInt()
+        if (pinIsText) {
+            pinContentW = newW.coerceIn(minSize, maxW)
+            content.layoutParams = FrameLayout.LayoutParams(
+                pinContentW, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            params.width = pinContentW
+            params.height = ViewGroup.LayoutParams.WRAP_CONTENT
+        } else {
+            var w = newW.coerceIn(minSize, maxW)
+            var h = (w / pinAspect).toInt()
+            if (h > maxH) {
+                h = maxH
+                w = (h * pinAspect).toInt()
+            }
+            if (h < minSize) {
+                h = minSize
+                w = (h * pinAspect).toInt()
+            }
+            if (w > maxW) {
+                w = maxW
+                h = (w / pinAspect).toInt()
+            }
+            pinContentW = w
+            pinContentH = h
+            content.layoutParams = FrameLayout.LayoutParams(w, h)
+            params.width = w
+            params.height = h
+        }
+        content.requestLayout()
     }
 
     private fun closePin() {
         pinView?.let { safeRemoveView(it) }
         pinView = null
-        pinImageView = null
+        pinParams = null
+        pinContent = null
+        pinCloseBtn = null
+        pinHandles.clear()
+        pinSelected = false
     }
 
     // ---------- 统一裁剪 overlay（v3.0 item 6：一套代码，两种底图） ----------
@@ -1226,6 +1792,14 @@ class SnapAccessibilityService : AccessibilityService() {
     /**
      * 统一裁剪入口。file == null：直接在真屏上画框（确认时再截屏）；
      * file != null：截图铺底裁剪。点“复制”才截+裁+复制，之前只改框。
+     *
+     * v4.0：
+     * - 窗口全屏盖到状态栏：显式用整屏宽高 + FLAG_LAYOUT_INSET_DECOR，
+     *   不再靠 MATCH_PARENT（系统会对 overlay 窗口做 inset，
+     *   之前顶部状态栏那一块框选不到）；框的 top 允许到 0。
+     * - 顶部提示文字删掉（挡视线，用户已经知道怎么画框）。
+     * - 底栏 5 个小圆角药丸按钮：取消 / 重选 / 识别文字 / 钉住 / 复制
+     *   （36dp 高、12sp、18dp 圆角）；识别和钉住在两种模式下都有。
      */
     fun showCropOverlay(file: File?) {
         closeCropOverlay()
@@ -1243,37 +1817,44 @@ class SnapAccessibilityService : AccessibilityService() {
                     setBackgroundColor(if (liveMode) Color.TRANSPARENT else 0xFF000000.toInt())
                 }
                 val cropView = UnifiedCropView(this, bitmap)
-                val hint = TextView(this).apply {
-                    text = if (liveMode) "拖出要截的框：框里拖动移位，拖边改大小，框外重画，点“复制”确认"
-                    else "拖框裁剪：框里拖动移位，拖边改大小，框外重画，点“复制”确认"
-                    textSize = 14f
-                    setTextColor(Color.WHITE)
-                    setBackgroundColor(0xCC1E1E1E.toInt())
-                    setPadding(dp(12), dp(8), dp(12), dp(8))
-                }
                 val bar = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER
-                    setPadding(dp(12), dp(12), dp(12), dp(12))
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
                     setBackgroundColor(0xCC1E1E1E.toInt())
                 }
                 fun barButton(label: String, action: () -> Unit) {
-                    val b = smallButton(label, action)
-                    val lp = LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                    ).apply {
-                        marginStart = dp(4)
-                        marginEnd = dp(4)
-                    }
-                    bar.addView(b, lp)
+                    bar.addView(pillButton(label, action))
                 }
                 barButton("取消") { closeCropOverlay() }
                 barButton("重选") { cropView.clearRect() }
-                if (!liveMode) {
-                    barButton("识别文字") {
-                        val r = cropView.bitmapRect()
-                        val target = if (r != null) {
-                            ScreenshotHelper.cropBitmap(file!!, r.left, r.top, r.width(), r.height())
+                barButton("识别文字") {
+                    val r = cropView.viewRect()
+                    if (liveMode) {
+                        // 先截一张干净的（悬浮层都藏起来），再按框裁出来识别；
+                        // 识别面板关掉后裁剪 overlay 还在（不关），可以继续调框。
+                        captureScreenshotHidden(excludeFromRestore = root) { shot ->
+                            root.visibility = View.VISIBLE
+                            if (shot == null) {
+                                Toast.makeText(this, "截屏失败，请检查 root", Toast.LENGTH_SHORT).show()
+                                return@captureScreenshotHidden
+                            }
+                            val target = if (r != null && r.width() >= 10 && r.height() >= 10) {
+                                ScreenshotHelper.cropBitmap(
+                                    shot, r.left.toInt(), r.top.toInt(),
+                                    r.width().toInt(), r.height().toInt()
+                                )
+                            } else {
+                                BitmapFactory.decodeFile(shot.absolutePath)
+                            }
+                            shot.delete()
+                            if (target != null) showOcrResultBitmap(target)
+                            else Toast.makeText(this, "识别失败", Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        val br = cropView.bitmapRect()
+                        val target = if (br != null) {
+                            ScreenshotHelper.cropBitmap(file!!, br.left, br.top, br.width(), br.height())
                         } else {
                             BitmapFactory.decodeFile(file!!.absolutePath)
                         }
@@ -1282,6 +1863,56 @@ class SnapAccessibilityService : AccessibilityService() {
                         } else {
                             Toast.makeText(this, "识别失败", Toast.LENGTH_SHORT).show()
                         }
+                    }
+                }
+                barButton("钉住") {
+                    val r = cropView.viewRect()
+                    if (liveMode) {
+                        if (r == null || r.width() < 10 || r.height() < 10) {
+                            Toast.makeText(this, "先拖出一个框", Toast.LENGTH_SHORT).show()
+                            return@barButton
+                        }
+                        captureScreenshotHidden(excludeFromRestore = root) { shot ->
+                            if (shot == null) {
+                                Toast.makeText(this, "截屏失败，请检查 root", Toast.LENGTH_SHORT).show()
+                                closeCropOverlay()
+                                return@captureScreenshotHidden
+                            }
+                            val cropped = ScreenshotHelper.cropBitmap(
+                                shot, r.left.toInt(), r.top.toInt(),
+                                r.width().toInt(), r.height().toInt()
+                            )
+                            shot.delete()
+                            if (cropped == null) {
+                                Toast.makeText(this, "裁剪失败", Toast.LENGTH_SHORT).show()
+                            } else {
+                                val out = ScreenshotHelper.saveBitmapFile(this, cropped)
+                                cropped.recycle()
+                                if (out != null) pinImage(out)
+                            }
+                            closeCropOverlay()
+                        }
+                    } else {
+                        val br = cropView.bitmapRect()
+                        if (br == null) {
+                            Toast.makeText(this, "先拖出一个框", Toast.LENGTH_SHORT).show()
+                            return@barButton
+                        }
+                        Thread {
+                            val cropped = ScreenshotHelper.cropBitmap(
+                                file!!, br.left, br.top, br.width(), br.height()
+                            )
+                            mainHandler.post {
+                                if (cropped == null) {
+                                    Toast.makeText(this, "裁剪失败", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    val out = ScreenshotHelper.saveBitmapFile(this, cropped)
+                                    cropped.recycle()
+                                    if (out != null) pinImage(out)
+                                }
+                                closeCropOverlay()
+                            }
+                        }.start()
                     }
                 }
                 barButton("复制") {
@@ -1293,36 +1924,32 @@ class SnapAccessibilityService : AccessibilityService() {
                     // 确认复制给一下触觉反馈
                     bar.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                     if (liveMode) {
-                        // 藏 overlay，等 250ms 再截，否则截到的图里会有遮罩和框
-                        root.visibility = View.INVISIBLE
-                        mainHandler.postDelayed({
-                            Thread {
-                                val shot = ScreenshotHelper.takeScreenshot(this)
-                                mainHandler.post {
-                                    if (shot == null) {
-                                        Toast.makeText(this, "截屏失败，请检查 root", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        val cropped = ScreenshotHelper.cropBitmap(
-                                            shot,
-                                            r.left.toInt(), r.top.toInt(),
-                                            r.width().toInt(), r.height().toInt()
-                                        )
-                                        if (cropped == null) {
-                                            Toast.makeText(this, "裁剪失败", Toast.LENGTH_SHORT).show()
-                                        } else {
-                                            val out = ScreenshotHelper.saveBitmapFile(this, cropped)
-                                            cropped.recycle()
-                                            if (out != null) {
-                                                ScreenshotHelper.copyImageToClipboard(this, out)
-                                                showFloatingThumbnail(out)
-                                            }
-                                        }
-                                        shot.delete()
+                        // 截一张干净的（悬浮层都藏起来，包括这个裁剪 overlay
+                        // 本身——它在 excludeFromRestore 里，拍完不恢复，
+                        // 回调里直接关掉，不闪）。
+                        captureScreenshotHidden(excludeFromRestore = root) { shot ->
+                            if (shot == null) {
+                                Toast.makeText(this, "截屏失败，请检查 root", Toast.LENGTH_SHORT).show()
+                            } else {
+                                val cropped = ScreenshotHelper.cropBitmap(
+                                    shot,
+                                    r.left.toInt(), r.top.toInt(),
+                                    r.width().toInt(), r.height().toInt()
+                                )
+                                if (cropped == null) {
+                                    Toast.makeText(this, "裁剪失败", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    val out = ScreenshotHelper.saveBitmapFile(this, cropped)
+                                    cropped.recycle()
+                                    if (out != null) {
+                                        ScreenshotHelper.copyImageToClipboard(this, out)
+                                        showFloatingThumbnail(out)
                                     }
-                                    closeCropOverlay()
                                 }
-                            }.start()
-                        }, 250)
+                                shot.delete()
+                            }
+                            closeCropOverlay()
+                        }
                     } else {
                         val br = cropView.bitmapRect()
                         if (br == null) {
@@ -1351,21 +1978,17 @@ class SnapAccessibilityService : AccessibilityService() {
                 }
                 root.addView(cropView, FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-                val hintLp = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; topMargin = dp(48) }
-                root.addView(hint, hintLp)
                 val barLp = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { gravity = Gravity.BOTTOM }
+                ).apply {
+                    gravity = Gravity.BOTTOM
+                    bottomMargin = dp(8)
+                }
                 root.addView(bar, barLp)
-                val params = overlayParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    Gravity.CENTER
-                )
+                // 全屏窗口：显式整屏尺寸 + 顶起 0,0，盖住状态栏那一块，
+                // 框选范围才能到屏幕最顶上（y=0）。
+                val params = fullScreenOverlayParams()
                 try {
                     windowManager.addView(root, params)
                     cropOverlay = root
@@ -1388,54 +2011,23 @@ class SnapAccessibilityService : AccessibilityService() {
     // ---------- 剪贴板 overlay（v3.0 item 4：可拖可改大小，仍是 service overlay） ----------
 
     /**
-     * 在无障碍服务里挂 ComposeView 需要自己给它一个 LifecycleOwner，
-     * 服务没有 Activity 的那些现成的；Recomposer 不用自己挂，
-     * ComposeView 挂到窗口上时会自动建。
-     */
-    private class OverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
-        private val registry = LifecycleRegistry(this)
-        private val savedStateController = SavedStateRegistryController.create(this)
-        // 关键：LifecycleOwner 在 lifecycle 2.8.x 里是 Kotlin 接口（LifecycleOwner.kt），
-        // 抽象成员是 property `lifecycle`，不是 Java 方法 getLifecycle()。
-        // 之前写的 override fun getLifecycle() 在真编译器（Gradle 解析 2.8.5）上报
-        // "does not implement abstract member 'lifecycle'" + "'getLifecycle' overrides
-        // nothing"，构建 #23 就是这么失败的。本地旧 jar（lifecycle-common 2.3.1，
-        // Java 接口）上反过来是对的，所以本地检查会误判——以 Gradle 为准。
-        // （javap 验证：2.8.5 的 LifecycleOwner.class 来自 LifecycleOwner.kt，
-        //  含 Kotlin 元数据，成员是 val lifecycle。）
-        override val lifecycle: Lifecycle
-            get() = registry
-        override val savedStateRegistry: SavedStateRegistry
-            get() = savedStateController.savedStateRegistry
-
-        fun onCreate() {
-            savedStateController.performAttach()
-            savedStateController.performRestore(null)
-            registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-        }
-
-        fun onResume() {
-            registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-            registry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
-        }
-
-        fun onDestroy() {
-            registry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
-            registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-            registry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
-        }
-    }
-
-    /**
-     * 剪贴板面板：Compose 内容不变（还是 ClipboardPanelContent 那套深色磨砂
-     * 双列卡片），外面包一层 FrameLayout 当“窗口框”——
-     * 顶部 24dp 拖动条（带一颗小横条手柄）拖着移动整块面板；
-     * 4 个角各一个 20dp 触点（中间 8dp 小圆点），拖着改宽高，
-     * 左/上两个角还会跟着改 x/y；改大小直接改 LayoutParams，不重建 view，
-     * 手指走到哪尺寸跟到哪，不卡。最小 280x360dp，最大 90% 屏幕。
-     * 尺寸位置存 prefs，下次打开恢复；默认 85% 宽 x 70% 高、居中。
-     * 注意：面板还是 TYPE_ACCESSIBILITY_OVERLAY 的 service overlay，
-     * 不是 Activity，不切任务。
+     * v4.0：剪贴板面板改成纯 View 实现（ClipboardPanelView），
+     * 不再用 ComposeView / OverlayLifecycleOwner / SavedStateRegistry /
+     * recomposer。
+     *
+     * 为什么重写：v3 的面板是挂在无障碍服务里的 ComposeView（自己拼的
+     * OverlayLifecycleOwner + SavedStateRegistry + WindowRecomposerPolicy）。
+     * 用户一点“打开剪贴板”就直接退回桌面——服务和 App 是同一个进程，
+     * 服务主线程上一个未捕获异常（面板打开时的 lifecycle/recomposer 初始化）
+     * 会把整个进程拖垮，表现就是 App 直接消失。静态读代码定位不到是哪一行
+     * 先炸（setContent 本身不同步执行，异常发生在重组时），
+     * 所以本版把整条可疑链路一次拆掉：面板里没有任何 Compose，
+     * 打开面板不可能再死在那上面。
+     * 外观保持 v2/v3：深色磨砂底、顶部标题、全部 / 收藏 / 图片 / 文本
+     * 小药丸 tab、两列瀑布流卡片、相对时间、收藏星、... 菜单（卡片内展开
+     * 的小按钮，不用 PopupWindow）、图片按原图比例、文字大字。
+     * 顶栏拖位置 + 四角拉大小 + 尺寸位置存 prefs（v3 的机制照搬）。
+     * MainActivity 的“打开剪贴板”和悬浮球长按都调这一个入口。
      */
     fun showClipboardOverlay() {
         if (clipboardWrapper != null) return
@@ -1458,25 +2050,14 @@ class SnapAccessibilityService : AccessibilityService() {
             y = y.coerceIn(0, max(0, screenH - height))
 
             val wrapper = FrameLayout(this)
-            val composeView = ComposeView(this)
-            val owner = OverlayLifecycleOwner()
-            owner.onCreate()
-            // Kotlin 里的正确写法是扩展函数（ViewTreeLifecycleOwner 在 Kotlin 侧
-            // 不是类，是 @file:JvmName 的 facade，Java 式类名引用编不过）。
-            composeView.setViewTreeLifecycleOwner(owner)
-            composeView.setViewTreeSavedStateRegistryOwner(owner)
-            // 不自己挂 Recomposer：ComposeView 挂到窗口上时，AbstractComposeView
-            // 会走 WindowRecomposerPolicy，按上面挂的 LifecycleOwner 自动建一个
-            // lifecycle-aware 的 recomposer；detach / ON_DESTROY 时它自己 cancel。
-            composeView.setContent {
-                ClipboardPanelContent(onClose = { closeClipboardOverlay(animated = true) })
-            }
-            // Compose 内容从拖动条下面开始，免得拖动条盖住面板自己的标题/搜索/关闭
+            // 纯 View 面板，不再经过 Compose
+            val panel = ClipboardPanelView(this) { closeClipboardOverlay(animated = true) }
+            // 面板从拖动条下面开始，免得拖动条盖住面板自己的标题/搜索/关闭
             val contentLp = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             ).apply { topMargin = dp(24) }
-            wrapper.addView(composeView, contentLp)
+            wrapper.addView(panel, contentLp)
 
             val params = overlayParams(width, height, Gravity.TOP or Gravity.START).apply {
                 this.x = x
@@ -1604,29 +2185,23 @@ class SnapAccessibilityService : AccessibilityService() {
             addCornerHandle(Gravity.BOTTOM or Gravity.START, adjustLeft = true, adjustTop = false)
             addCornerHandle(Gravity.BOTTOM or Gravity.END, adjustLeft = false, adjustTop = false)
 
+            // 先把悬浮小图收起来，避免窗口叠窗口
+            closeThumbnail()
             windowManager.addView(wrapper, params)
             clipboardWrapper = wrapper
-            clipboardComposeView = composeView
-            clipboardLifecycleOwner = owner
-            owner.onResume()
             animateAppear(wrapper)
         } catch (e: Exception) {
-            Toast.makeText(this, "打开剪贴板失败：${e.message}", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "打开剪贴板失败：" + (e.message ?: "未知错误"), Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun closeClipboardOverlay(animated: Boolean) {
+    private fun closeClipboardOverlay(animated: Boolean = true) {
         val wrapper = clipboardWrapper ?: return
         if (clipboardClosing) return
         if (!animated) {
             clipboardClosing = false
             safeRemoveView(wrapper)
             clipboardWrapper = null
-            clipboardComposeView = null
-            // 移除 view 会触发 detach，WindowRecomposerPolicy 建的 recomposer
-            // 自己 cancel；onDestroy 再把 lifecycle 走到 DESTROYED，双保险。
-            clipboardLifecycleOwner?.onDestroy()
-            clipboardLifecycleOwner = null
             return
         }
         clipboardClosing = true
@@ -1635,9 +2210,6 @@ class SnapAccessibilityService : AccessibilityService() {
             if (clipboardWrapper == wrapper) {
                 safeRemoveView(wrapper)
                 clipboardWrapper = null
-                clipboardComposeView = null
-                clipboardLifecycleOwner?.onDestroy()
-                clipboardLifecycleOwner = null
             }
         }
     }
@@ -1778,6 +2350,8 @@ class SnapAccessibilityService : AccessibilityService() {
             val words = result.text?.let { OcrHelper.segmentWords(it) } ?: emptyList()
             val selected = mutableSetOf<Int>()
             var copySelectedBtn: Button? = null
+            // v4.0：“全选”要把所有词片都刷成选中态，所以留一份引用
+            val chips = mutableListOf<TextView>()
             fun refreshCopySelectedLabel() {
                 copySelectedBtn?.text = "复制已选 (${selected.size})"
                 copySelectedBtn?.isEnabled = selected.isNotEmpty()
@@ -1815,6 +2389,7 @@ class SnapAccessibilityService : AccessibilityService() {
                             refreshCopySelectedLabel()
                         }
                     }
+                    chips.add(chip)
                     flow.addView(chip)
                 }
                 scroll.addView(flow)
@@ -1842,6 +2417,27 @@ class SnapAccessibilityService : AccessibilityService() {
                 }.apply { isEnabled = false }
                 copySelectedBtn = copySelected
                 buttons.addView(copySelected)
+                // v4.0：全选（所有词片变蓝）/ 粘贴（把当前剪贴板内容粘到
+                // 正获得焦点的输入框；没点输入框时会 toast 提醒）
+                val selectAllBtn = smallButton("全选") {
+                    selected.clear()
+                    selected.addAll(words.indices)
+                    chips.forEachIndexed { idx, chip ->
+                        chip.background = chipBackground(selected.contains(idx))
+                    }
+                    refreshCopySelectedLabel()
+                }
+                val selectAllLp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(8) }
+                buttons.addView(selectAllBtn, selectAllLp)
+                val pasteBtn = smallButton("粘贴") { performPaste() }
+                val pasteLp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(8) }
+                buttons.addView(pasteBtn, pasteLp)
                 val copyAllBtn = smallButton("复制全部") {
                     ScreenshotHelper.copyTextToClipboard(this, result.text)
                 }
