@@ -1,6 +1,9 @@
 package com.naonao.snapcopy
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Outline
@@ -58,6 +61,29 @@ class ClipboardPanelView(
     private var query = ""
     private val mainHandler = Handler(Looper.getMainLooper())
     private var openMenu: View? = null
+
+    /**
+     * v5.0：剪贴板一有新内容（截屏复制、裁剪复制、卡片重拷、文字复制）
+     * 就收到广播、立刻刷新——之前面板只在创建时读一次历史，面板开着
+     * 的时候再复制一张图，面板里永远看不到它。
+     */
+    private val clipChangedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            refresh()
+        }
+    }
+    private var receiverRegistered = false
+
+    override fun onDetachedFromWindow() {
+        if (receiverRegistered) {
+            try {
+                context.unregisterReceiver(clipChangedReceiver)
+            } catch (_: Exception) {
+            }
+            receiverRegistered = false
+        }
+        super.onDetachedFromWindow()
+    }
 
     private val columnLeft = LinearLayout(context).apply {
         orientation = VERTICAL
@@ -134,6 +160,14 @@ class ClipboardPanelView(
                 }
             }
         }
+        // v5.0：手动刷新按钮——面板开着时点一下就重读历史 + 系统剪贴板。
+        val refreshBtn = TextView(context).apply {
+            text = "↻"
+            textSize = 20f
+            setTextColor(0xFFFFFFFF.toInt())
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener { refresh() }
+        }
         val closeBtn = TextView(context).apply {
             text = "✕"
             textSize = 20f
@@ -142,6 +176,7 @@ class ClipboardPanelView(
             setOnClickListener { onClose() }
         }
         header.addView(title)
+        header.addView(refreshBtn)
         header.addView(searchBtn)
         header.addView(closeBtn)
         addView(header)
@@ -279,6 +314,15 @@ class ClipboardPanelView(
         addView(bottom)
 
         refresh()
+        try {
+            context.registerReceiver(
+                clipChangedReceiver,
+                IntentFilter(SnapAccessibilityService.ACTION_CLIPBOARD_CHANGED),
+                Context.RECEIVER_NOT_EXPORTED
+            )
+            receiverRegistered = true
+        } catch (_: Exception) {
+        }
     }
 
     private fun pillButton(label: String, onClick: () -> Unit): Button {
@@ -301,10 +345,33 @@ class ClipboardPanelView(
         }
     }
 
-    /** 重新读历史（后台线程读，主线程重建卡片）。 */
+    /**
+     * 重新读历史（后台线程读，主线程重建卡片）。
+     * v5.0：每次刷新都先做两件事——① 把系统剪贴板里正有的图片同步
+     * 进历史（别的 App 拷的图也能在面板里看到）；② 系统剪贴板里
+     * 正有文字、历史里又没有它时，当一条临时卡片放最前面（不写
+     * 历史，关面板就没了，点一下就能重新复制它）。
+     */
     fun refresh() {
         Thread {
-            val all = ClipboardHistory.listItems(context)
+            ClipboardHistory.syncFromSystemClipboard(context)
+            val all = ClipboardHistory.listItems(context).toMutableList()
+            val sysText = ClipboardHistory.systemClipboardText(context)?.trim()
+            if (!sysText.isNullOrBlank() &&
+                all.none { it.type == ClipType.TEXT && it.text == sysText }
+            ) {
+                all.add(
+                    0,
+                    ClipItem(
+                        id = "sysclip",
+                        type = ClipType.TEXT,
+                        filePath = null,
+                        text = sysText,
+                        timeMs = System.currentTimeMillis(),
+                        favorite = false
+                    )
+                )
+            }
             mainHandler.post {
                 items = all
                 rebuild()
@@ -445,8 +512,14 @@ class ClipboardPanelView(
             }
         }
         menuItem("删除") {
-            ClipboardHistory.deleteItem(context, item)
-            refresh()
+            if (item.id == "sysclip") {
+                // 临时卡片（系统剪贴板里的文字）不在历史里，直接从列表里拿掉
+                items = items.filter { it.id != "sysclip" }
+                rebuild()
+            } else {
+                ClipboardHistory.deleteItem(context, item)
+                refresh()
+            }
         }
         more.setOnClickListener {
             if (menu.visibility == View.VISIBLE) {
