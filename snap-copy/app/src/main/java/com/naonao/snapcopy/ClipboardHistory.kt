@@ -7,7 +7,9 @@ import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -36,12 +38,59 @@ object ClipboardHistory {
     const val MAX_ITEMS = 30
     private const val TAG = "SnapCopyHistory"
 
+    /** 文件 / 字节内容的 SHA-256（图片去重用，按内容认同一张图，不认 URI 字符串）。 */
+    private fun sha256(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    /** v7.0 调用来源追踪：每一次历史写入都记下是谁调的（类.方法:行号），
+     * 用户在 logcat 里搜 SnapCopyHistory 就能数出一次截图复制到底写了几份、
+     * 每一份是从哪条路来的。 */
+    private fun callerInfo(): String {
+        val stack = Thread.currentThread().stackTrace
+        for (el in stack) {
+            val cls = el.className
+            if (cls.startsWith("com.naonao.snapcopy") &&
+                !cls.endsWith("ClipboardHistory") &&
+                el.methodName != "callerInfo"
+            ) {
+                return "${cls.substringAfterLast('.')}.${el.methodName}:${el.lineNumber}"
+            }
+        }
+        return "unknown"
+    }
+
+    private fun sha256(file: File): String? {
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { input ->
+                val buf = ByteArray(64 * 1024)
+                var n: Int
+                while (input.read(buf).also { n = it } >= 0) digest.update(buf, 0, n)
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
      * v5.0：从系统剪贴板同步一张图片进历史（面板每次打开都调一次）。
      * 只认 URI 指向的图片（ClipData.getItemAt(0).uri）。同一条 URI
      * 只同步一次（记在 prefs 里），避免每次打开面板都重复存一张。
      * 读不到流（对方 App 没给权限）就跳过、不报错、不造假条目。
      * 返回 true 表示新存了一张。
+     *
+     * v7.0（用户实测：截全屏并复制后剪贴板里出现两张一样的）：
+     * 真正的重复就是这里——copyImageToClipboard 先调 add() 把图存成
+     * shot_<毫秒>_<随机>.png，然后发广播、面板 refresh() 又调这个
+     * sync：它读系统剪贴板里那个 FileProvider URI（指向 shots/ 里
+     * 的原图），原样再存一份 clip_<毫秒>.png。两份字节一模一样，
+     * 但文件名和 URI 字符串都不同，所以 v5 的 lastSyncedClipUri
+     * 去重根本拦不住。本版按内容去重：先算 incoming 字节的 SHA-256，
+     * 历史里已经有同样大小、同样哈希的文件就直接跳过（只更新
+     * lastSyncedClipUri，不再存第二份）。
      */
     fun syncFromSystemClipboard(context: Context): Boolean {
         return try {
@@ -59,10 +108,28 @@ object ClipboardHistory {
                 null
             } ?: return false
             if (bytes.size < 1024) return false
+            // v7.0：按内容去重——这张图已经在历史里（就是刚拷的那张，
+            // 只是文件名不同）就不再存第二份。
+            val hash = sha256(bytes)
+            val alreadyThere = list(context).any { file ->
+                file.length() == bytes.size.toLong() && sha256(file) == hash
+            }
+            if (alreadyThere) {
+                SnapPrefs.setLastSyncedClipUri(context, uriStr)
+                Log.i(TAG, "sync: same image already in history, skipped ($uriStr)")
+                return false
+            }
             val dir = ScreenshotHelper.historyDir(context)
             val dest = File(dir, "clip_${System.currentTimeMillis()}.png")
             FileOutputStream(dest).use { it.write(bytes) }
             if (!dest.exists() || dest.length() == 0L) return false
+            // v7.0：每一次写入都记文件名 + 调用来源 + 时间戳毫秒，
+            // 一次截图复制写了几份、在 logcat 里数得出来。
+            Log.i(
+                TAG,
+                "sync: saved ${dest.name} (${dest.length()} bytes) " +
+                    "from=$uriStr caller=${callerInfo()} at=${System.currentTimeMillis()}"
+            )
             SnapPrefs.setLastSyncedClipUri(context, uriStr)
             trim(context)
             true
@@ -175,7 +242,11 @@ object ClipboardHistory {
      * （之前都是 shot_<毫秒>.png，同一毫秒会丢一张）。
      * 存失败不再悄悄吞掉：Log.e 留一条，调用方能知道历史没写进去
      * （v4 之前这里 catch 后返回 null、调用方也不检查返回值，
-     * 历史写失败了用户只看到“已复制”，面板里却永远没图）。 */
+     * 历史写失败了用户只看到“已复制”，面板里却永远没图）。
+     * v7.0：同一张图（同样大小 + 同样 SHA-256）在 2 秒内重复存就
+     * 跳过、返回已有的那一份——截屏并复制只触发一次存历史，
+     * 但同一张图万一从两条路（小图“复制”+ 面板同步）同时进来，
+     * 这里是最后一道防线。每次成功写入都记一条 Log，方便查重复。 */
     fun add(context: Context, src: File): File? {
         return try {
             val dir = ScreenshotHelper.historyDir(context)
@@ -183,11 +254,31 @@ object ClipboardHistory {
                 trim(context)
                 return src
             }
+            // v7.0：2 秒内同样内容的重复写入直接跳过。
+            val srcHash = sha256(src)
+            if (srcHash != null) {
+                val now = System.currentTimeMillis()
+                val dup = list(context).firstOrNull { file ->
+                    file.length() == src.length() &&
+                        now - file.lastModified() < 2000 &&
+                        sha256(file) == srcHash
+                }
+                if (dup != null) {
+                    Log.i(TAG, "add: duplicate of ${dup.name} within 2s, skipped ${src.name}")
+                    return dup
+                }
+            }
             val dest = File(
                 dir,
                 "shot_${System.currentTimeMillis()}_${(1000..9999).random()}.png"
             )
             src.copyTo(dest, overwrite = true)
+            // v7.0：每一次写入都记文件名 + 调用来源 + 时间戳毫秒。
+            Log.i(
+                TAG,
+                "add: saved ${dest.name} (${dest.length()} bytes) from ${src.name} " +
+                    "caller=${callerInfo()} at=${System.currentTimeMillis()}"
+            )
             trim(context)
             dest
         } catch (e: Exception) {
