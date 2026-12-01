@@ -31,10 +31,15 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
     enum class Tool { TEXT, MOSAIC, DOODLE, ARROW, SHAPE }
     enum class ShapeKind { RECT, CIRCLE, LINE }
 
+    /** v8.0：马赛克效果。PIXEL 像素块（原来唯一的一种）/ FROSTED 磨砂
+     * （模糊底 + 35% 白，磨砂透明质感）/ BLUR  plain 模糊。 */
+    enum class MosaicEffect { PIXEL, FROSTED, BLUR }
+
     var tool: Tool = Tool.DOODLE
     var strokeColor: Int = Color.WHITE
     var strokeWidthDp: Float = 8f
     var shapeKind: ShapeKind = ShapeKind.RECT
+    var mosaicEffect: MosaicEffect = MosaicEffect.PIXEL
 
     /** 文字工具点画布时回调（Bitmap 坐标），由外层弹输入框，输完调 addText。 */
     var onRequestText: ((Float, Float) -> Unit)? = null
@@ -49,11 +54,28 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
         Bitmap.createScaledBitmap(small, base.width, base.height, false)
     }
 
+    // v8.0：模糊底（磨砂和模糊共用）：缩到 1/8 再有滤镜放大回原尺寸，
+    // 就是平滑的模糊。磨砂 = 这张模糊底 + 35% 白色覆盖。
+    private val blurBitmap: Bitmap by lazy {
+        val small = Bitmap.createScaledBitmap(
+            base, max(1, base.width / 8), max(1, base.height / 8), true
+        )
+        Bitmap.createScaledBitmap(small, base.width, base.height, true)
+    }
+
     private sealed class Op
     private data class StrokeOp(val points: MutableList<PointF>, val color: Int, val widthPx: Float) : Op()
-    private data class MosaicOp(val points: MutableList<PointF>, val brushPx: Float) : Op()
+    private data class MosaicOp(
+        val points: MutableList<PointF>, val brushPx: Float,
+        val effect: MosaicEffect
+    ) : Op()
     private data class ArrowOp(val from: PointF, val to: PointF, val color: Int, val widthPx: Float) : Op()
-    private data class ShapeOp(val kind: ShapeKind, val rect: RectF, val color: Int, val widthPx: Float) : Op()
+    private data class ShapeOp(
+        val kind: ShapeKind, val rect: RectF, val color: Int, val widthPx: Float,
+        /** v8.0：直线才有值——起点/当前点原样存（见下面直线 bug 的修法）。 */
+        val lineFrom: PointF? = null,
+        val lineTo: PointF? = null
+    ) : Op()
     private data class TextOp(
         val text: String, var x: Float, var y: Float, var sizePx: Float, val color: Int
     ) : Op()
@@ -72,6 +94,9 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
     private var arrowTo: PointF? = null
     private var shapeStart: PointF? = null
     private var shapeRect: RectF? = null
+    /** v8.0：直线预览的起点/当前点（原样存，不归一化成矩形）。 */
+    private var lineFrom: PointF? = null
+    private var lineTo: PointF? = null
     private var dragText: TextOp? = null
     private var lastText: TextOp? = null
 
@@ -139,8 +164,20 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
         if (arrowFrom != null && arrowTo != null) {
             drawArrow(canvas, arrowFrom!!, arrowTo!!, strokeColor, dpToBitmapPx(strokeWidthDp))
         }
-        shapeRect?.let {
-            drawShape(canvas, shapeKind, it, strokeColor, dpToBitmapPx(strokeWidthDp))
+        // v8.0：直线预览直接画起点→当前点，不走归一化矩形（见 drawShape）。
+        if (shapeKind == ShapeKind.LINE && lineFrom != null && lineTo != null) {
+            val paint = Paint().apply {
+                color = strokeColor
+                style = Paint.Style.STROKE
+                strokeWidth = dpToBitmapPx(strokeWidthDp)
+                strokeCap = Paint.Cap.ROUND
+                isAntiAlias = true
+            }
+            canvas.drawLine(lineFrom!!.x, lineFrom!!.y, lineTo!!.x, lineTo!!.y, paint)
+        } else {
+            shapeRect?.let {
+                drawShape(canvas, shapeKind, it, strokeColor, dpToBitmapPx(strokeWidthDp))
+            }
         }
         canvas.restore()
     }
@@ -164,18 +201,31 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                 canvas.drawPath(path, paint)
             }
             is MosaicOp -> {
-                // 每一点画一个像素化图的圆形切片，刷子划过的地方就打码。
+                // 每一点画一个圆形切片，刷子划过的地方就打码；效果看
+                // MosaicOp.effect：像素 = 像素化图，模糊 = 平滑模糊图，
+                // 磨砂 = 模糊图 + 35% 白色覆盖（磨砂透明质感）。
                 val path = Path()
                 for (p in op.points) {
                     path.addCircle(p.x, p.y, op.brushPx / 2f, Path.Direction.CW)
                 }
                 canvas.save()
                 canvas.clipPath(path)
-                canvas.drawBitmap(mosaicBitmap, 0f, 0f, null)
+                when (op.effect) {
+                    MosaicEffect.PIXEL -> canvas.drawBitmap(mosaicBitmap, 0f, 0f, null)
+                    MosaicEffect.BLUR -> canvas.drawBitmap(blurBitmap, 0f, 0f, null)
+                    MosaicEffect.FROSTED -> {
+                        canvas.drawBitmap(blurBitmap, 0f, 0f, null)
+                        val white = Paint().apply {
+                            color = Color.WHITE
+                            alpha = 90 // 约 35%
+                        }
+                        canvas.drawRect(0f, 0f, base.width.toFloat(), base.height.toFloat(), white)
+                    }
+                }
                 canvas.restore()
             }
             is ArrowOp -> drawArrow(canvas, op.from, op.to, op.color, op.widthPx)
-            is ShapeOp -> drawShape(canvas, op.kind, op.rect, op.color, op.widthPx)
+            is ShapeOp -> drawShape(canvas, op.kind, op.rect, op.color, op.widthPx, op.lineFrom, op.lineTo)
             is TextOp -> {
                 val paint = Paint().apply {
                     color = op.color
@@ -213,7 +263,10 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
         canvas.drawLine(to.x, to.y, p2.x, p2.y, paint)
     }
 
-    private fun drawShape(canvas: Canvas, kind: ShapeKind, rect: RectF, color: Int, widthPx: Float) {
+    private fun drawShape(
+        canvas: Canvas, kind: ShapeKind, rect: RectF, color: Int, widthPx: Float,
+        lineFrom: PointF? = null, lineTo: PointF? = null
+    ) {
         val paint = Paint().apply {
             this.color = color
             style = Paint.Style.STROKE
@@ -223,7 +276,18 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
         when (kind) {
             ShapeKind.RECT -> canvas.drawRect(rect, paint)
             ShapeKind.CIRCLE -> canvas.drawOval(rect, paint)
-            ShapeKind.LINE -> canvas.drawLine(rect.left, rect.top, rect.right, rect.bottom, paint)
+            // v8.0：直线的 bug 在这里——旧版画的是
+            //   canvas.drawLine(rect.left, rect.top, rect.right, rect.bottom, paint)
+            // 而 rect 是 MOVE 里把起点和当前点归一化成的矩形
+            //   RectF(min(s.x, p.x), min(s.y, p.y), max(s.x, p.x), max(s.y, p.y))
+            // 所以不管往哪个方向拖，画出来的永远是矩形左上→右下的 ↘ 对角线
+            // （往右上 ↗ 拖也画 ↘）。修法：ShapeOp 另存起点/当前点原样
+            // （lineFrom/lineTo），直线直接画这两点；矩形/圆形仍用归一化矩形。
+            ShapeKind.LINE -> if (lineFrom != null && lineTo != null) {
+                canvas.drawLine(lineFrom.x, lineFrom.y, lineTo.x, lineTo.y, paint)
+            } else {
+                canvas.drawLine(rect.left, rect.top, rect.right, rect.bottom, paint)
+            }
         }
     }
 
@@ -262,11 +326,16 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                     }
                     Tool.MOSAIC -> {
                         activeMosaic = MosaicOp(
-                            mutableListOf(p), dpToBitmapPx(strokeWidthDp) * 3f
+                            mutableListOf(p), dpToBitmapPx(strokeWidthDp) * 3f,
+                            mosaicEffect
                         )
                     }
                     Tool.ARROW -> arrowFrom = p
-                    Tool.SHAPE -> shapeStart = p
+                    Tool.SHAPE -> {
+                        shapeStart = p
+                        lineFrom = null
+                        lineTo = null
+                    }
                 }
                 return true
             }
@@ -296,9 +365,17 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                 }
                 if (shapeStart != null) {
                     val s = shapeStart!!
-                    shapeRect = RectF(
-                        min(s.x, p.x), min(s.y, p.y), max(s.x, p.x), max(s.y, p.y)
-                    )
+                    if (shapeKind == ShapeKind.LINE) {
+                        // v8.0：直线不归一化成矩形——起点/当前点原样存，
+                        // 画的就是按下点 → 当前点。归一化会丢方向（见 drawShape）。
+                        lineFrom = s
+                        lineTo = p
+                        shapeRect = null
+                    } else {
+                        shapeRect = RectF(
+                            min(s.x, p.x), min(s.y, p.y), max(s.x, p.x), max(s.y, p.y)
+                        )
+                    }
                     invalidate()
                     return true
                 }
@@ -319,11 +396,28 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                 arrowFrom = null
                 arrowTo = null
                 val rect = shapeRect
-                if (rect != null && (rect.width() > 8f || rect.height() > 8f)) {
+                if (shapeKind == ShapeKind.LINE) {
+                    // v8.0：直线按两点长度判有效，起点/当前点原样存进 Op。
+                    val lf = lineFrom
+                    val lt = lineTo
+                    if (lf != null && lt != null &&
+                        hypot(lt.x - lf.x, lt.y - lf.y) > 8f
+                    ) {
+                        ops.add(
+                            ShapeOp(
+                                shapeKind,
+                                RectF(min(lf.x, lt.x), min(lf.y, lt.y), max(lf.x, lt.x), max(lf.y, lt.y)),
+                                strokeColor, dpToBitmapPx(strokeWidthDp), lf, lt
+                            )
+                        )
+                    }
+                } else if (rect != null && (rect.width() > 8f || rect.height() > 8f)) {
                     ops.add(ShapeOp(shapeKind, rect, strokeColor, dpToBitmapPx(strokeWidthDp)))
                 }
                 shapeStart = null
                 shapeRect = null
+                lineFrom = null
+                lineTo = null
                 invalidate()
                 return true
             }
