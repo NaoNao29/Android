@@ -24,9 +24,15 @@ object SnapPrefs {
     const val CURSOR_FILE = "cursor_prefs"
 
     const val KEY_MASTER = "master_enabled"
-    const val KEY_PIN_OPACITY = "pin_opacity"
     const val KEY_CURSOR_ENABLED = "cursor_enabled"
-    const val KEY_CURSOR_DURATION_MS = "cursor_duration_ms"
+    // v6.0：光标改成按速度算时长，固定时长滑杆已删（见下面的速度参数）。
+    // 速度 = 每 100px 要多少毫秒；时长 = 距离/100 × 速度，再夹在最短/最长之间。
+    const val KEY_CURSOR_SPEED_MS_PER_100PX = "cursor_speed_ms_per_100px"
+    const val KEY_CURSOR_MIN_MS = "cursor_min_ms"
+    const val KEY_CURSOR_MAX_MS = "cursor_max_ms"
+    const val KEY_CURSOR_INTERPOLATOR = "cursor_interpolator"
+    // v6.0：截全屏后自动复制。关掉时，截全屏只出悬浮小图、不复制，
+    // 由小图上的“复制”按钮决定拷不拷。
 
     // ---------- v3.0 悬浮球 ----------
     const val KEY_BALL_X_FRAC = "ball_x_frac" // 0 = 屏幕左，1 = 屏幕右（球中心位置）
@@ -54,9 +60,11 @@ object SnapPrefs {
         SWIPE_RIGHT("swipe_right", "右滑")
     }
 
-    /** 每个手势能绑定的动作。v4.0 新增：全选 / 复制 / 粘贴。 */
+    /** 每个手势能绑定的动作。v4.0 新增：全选 / 复制 / 粘贴。
+     * v6.0 新增：截全屏（不复制）——只截屏出小图，复制由小图上的按钮决定。 */
     enum class BallAction(val key: String, val label: String) {
         FULL_COPY("full_copy", "截全屏并复制"),
+        FULL_SHOT_ONLY("full_shot_only", "截全屏（不复制）"),
         DRAW_RECT("draw_rect", "直接画框截图"),
         OPEN_CLIPBOARD("open_clipboard", "打开剪贴板"),
         PIN_LAST("pin_last", "钉住上次截图"),
@@ -194,7 +202,7 @@ object SnapPrefs {
             .apply()
     }
 
-    // ---------- 总开关 / 钉住透明度 ----------
+    // ---------- 总开关 ----------
 
     fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -209,13 +217,6 @@ object SnapPrefs {
         prefs(context).edit().putBoolean(KEY_MASTER, value).apply()
     }
 
-    fun pinOpacity(context: Context): Float =
-        prefs(context).getFloat(KEY_PIN_OPACITY, 0.85f).coerceIn(0.3f, 1.0f)
-
-    fun setPinOpacity(context: Context, value: Float) {
-        prefs(context).edit().putFloat(KEY_PIN_OPACITY, value.coerceIn(0.3f, 1.0f)).apply()
-    }
-
     fun isCursorEnabled(context: Context): Boolean =
         cursorPrefs(context).getBoolean(KEY_CURSOR_ENABLED, false)
 
@@ -225,20 +226,77 @@ object SnapPrefs {
         writeCursorJson(context)
     }
 
-    fun cursorDurationMs(context: Context): Int =
-        cursorPrefs(context).getInt(KEY_CURSOR_DURATION_MS, 120)
+    /**
+     * v6.0 光标参数（取代之前固定时长的滑杆）：
+     * 固定时长的问题是——短距离也得滑满 120ms（显得慢吞吞）、
+     * 长距离 120ms 就滑完（显得一跳一跳），所以用户觉得一下快一下慢。
+     * 改成按速度算：时长 = 距离 ÷ 100 × 速度，再夹在最短/最长之间，
+     * 这样不管多远，光标滑的速度都是一样的。
+     */
+    enum class CursorInterpolator(val key: String, val label: String) {
+        DECELERATE("decelerate", "减速（先快后慢）"),
+        LINEAR("linear", "匀速"),
+        ACCELERATE_DECELERATE("accelerate_decelerate", "先慢后快再慢")
+    }
 
-    fun setCursorDurationMs(context: Context, value: Int) {
-        cursorPrefs(context).edit().putInt(KEY_CURSOR_DURATION_MS, value.coerceIn(60, 250)).apply()
+    /** 速度：每 100px 多少毫秒，20–200，默认 60。 */
+    fun cursorSpeedMsPer100px(context: Context): Int =
+        cursorPrefs(context).getInt(KEY_CURSOR_SPEED_MS_PER_100PX, 60).coerceIn(20, 200)
+
+    fun setCursorSpeedMsPer100px(context: Context, value: Int) {
+        cursorPrefs(context).edit().putInt(KEY_CURSOR_SPEED_MS_PER_100PX, value.coerceIn(20, 200)).apply()
         makeCursorPrefsWorldReadable(context)
         writeCursorJson(context)
+    }
+
+    /** 最短时长：40–200ms，默认 60。 */
+    fun cursorMinMs(context: Context): Int =
+        cursorPrefs(context).getInt(KEY_CURSOR_MIN_MS, 60).coerceIn(40, 200)
+
+    fun setCursorMinMs(context: Context, value: Int) {
+        cursorPrefs(context).edit().putInt(KEY_CURSOR_MIN_MS, value.coerceIn(40, 200)).apply()
+        makeCursorPrefsWorldReadable(context)
+        writeCursorJson(context)
+    }
+
+    /** 最长时长：100–500ms，默认 250。 */
+    fun cursorMaxMs(context: Context): Int =
+        cursorPrefs(context).getInt(KEY_CURSOR_MAX_MS, 250).coerceIn(100, 500)
+
+    fun setCursorMaxMs(context: Context, value: Int) {
+        cursorPrefs(context).edit().putInt(KEY_CURSOR_MAX_MS, value.coerceIn(100, 500)).apply()
+        makeCursorPrefsWorldReadable(context)
+        writeCursorJson(context)
+    }
+
+    fun cursorInterpolator(context: Context): CursorInterpolator {
+        val raw = cursorPrefs(context).getString(KEY_CURSOR_INTERPOLATOR, null)
+        return CursorInterpolator.values().firstOrNull { it.key == raw }
+            ?: CursorInterpolator.DECELERATE
+    }
+
+    fun setCursorInterpolator(context: Context, value: CursorInterpolator) {
+        cursorPrefs(context).edit().putString(KEY_CURSOR_INTERPOLATOR, value.key).apply()
+        makeCursorPrefsWorldReadable(context)
+        writeCursorJson(context)
+    }
+
+    /** v6.0：截全屏后自动复制。默认开（老行为不变）；关掉就只出小图。 */
+    fun autoCopyAfterShot(context: Context): Boolean =
+        prefs(context).getBoolean("auto_copy_after_shot", true)
+
+    fun setAutoCopyAfterShot(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean("auto_copy_after_shot", value).apply()
     }
 
     /** 光标配置 JSON 文本，App 和 LSPosed 模块共用同一份。 */
     fun cursorJsonText(context: Context): String {
         val obj = JSONObject()
         obj.put("enabled", isCursorEnabled(context))
-        obj.put("durationMs", cursorDurationMs(context))
+        obj.put("speedMsPer100px", cursorSpeedMsPer100px(context))
+        obj.put("minMs", cursorMinMs(context))
+        obj.put("maxMs", cursorMaxMs(context))
+        obj.put("interpolator", cursorInterpolator(context).key)
         return obj.toString()
     }
 
