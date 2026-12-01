@@ -3,7 +3,6 @@ package com.naonao.snapcopy
 import android.accessibilityservice.AccessibilityService
 import android.animation.ValueAnimator
 import android.content.BroadcastReceiver
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -15,8 +14,10 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
+import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Shader
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -32,6 +33,9 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
@@ -169,6 +173,9 @@ class SnapAccessibilityService : AccessibilityService() {
     private var clipboardWrapper: View? = null
     private var clipboardPanelView: ClipboardPanelView? = null
     private var clipboardClosing = false
+    /** v6.0：剪贴板淡出动画的代次——重开面板时 +1，旧的结束回调
+     * 发现代次对不上就不移除，免得把刚重开的面板又删了（闪一下的另一条路）。 */
+    private var clipboardDismissGen = 0
     private var ocrResultView: View? = null
     // 30 秒超时自动移除的保护（裁剪 / OCR）
     private val autoRemoveRunnables = mutableMapOf<View, Runnable>()
@@ -272,6 +279,7 @@ class SnapAccessibilityService : AccessibilityService() {
 
     private fun removeOverlays() {
         removeBall()
+        closeThumbnail()
         closeCropOverlay()
         closeClipboardOverlay(animated = false)
         closeOcrResult()
@@ -375,34 +383,20 @@ class SnapAccessibilityService : AccessibilityService() {
 
     // ---------- 悬浮球（v3.0 item 2，替代 v2 边缘手柄） ----------
 
-    /** 液态玻璃圆球：深色半透明底 + 白色描边 + 顶部高光 + 相机图形。 */
+    /** v6.0 小爱同学灵感球：彩色渐变圆球（手绘，不用任何图片资源）。
+     * 灵感球本体就是一颗彩色玻璃球：深蓝 → 紫 → 粉的径向渐变，
+     * 左上角一道白色高光、底部一圈淡淡的内 glow，边缘一圈细白描边。
+     * 48dp 里也要一眼看出是颗彩色球，不是扁图标，所以相机图形删了，
+     * 整个球面就是渐变本身。 */
     private inner class BallView(context: Context) : View(context) {
-        private val fillPaint = Paint().apply {
-            color = 0xCC1E1E1E.toInt()
+        private val strokePaint = Paint().apply {
+            color = 0x99FFFFFF.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = 1.5f * resources.displayMetrics.density
             isAntiAlias = true
         }
         private val glossPaint = Paint().apply {
-            color = 0x2EFFFFFF.toInt()
-            isAntiAlias = true
-        }
-        private val strokePaint = Paint().apply {
-            color = 0x80FFFFFF.toInt()
-            style = Paint.Style.STROKE
-            strokeWidth = 2f * resources.displayMetrics.density
-            isAntiAlias = true
-        }
-        private val glyphPaint = Paint().apply {
             color = Color.WHITE
-            style = Paint.Style.STROKE
-            strokeWidth = 2.5f * resources.displayMetrics.density
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-            isAntiAlias = true
-        }
-        private val lensPaint = Paint().apply {
-            color = Color.WHITE
-            style = Paint.Style.STROKE
-            strokeWidth = 2f * resources.displayMetrics.density
             isAntiAlias = true
         }
 
@@ -410,24 +404,53 @@ class SnapAccessibilityService : AccessibilityService() {
             val cx = width / 2f
             val cy = height / 2f
             val r = min(width, height) / 2f - 2f
-            canvas.drawCircle(cx, cy, r, fillPaint)
-            // 顶部高光：一道淡淡的弧光，液态玻璃的感觉就靠它
-            canvas.drawArc(
-                RectF(cx - r * 0.7f, cy - r * 0.95f, cx + r * 0.7f, cy + r * 0.1f),
-                200f, 140f, false, glossPaint
+            // 球体：径向渐变，深蓝（左上）→ 紫罗兰（中）→ 粉红（右下）
+            val orbPaint = Paint().apply {
+                isAntiAlias = true
+                shader = RadialGradient(
+                    cx - r * 0.35f, cy - r * 0.4f, r * 1.25f,
+                    intArrayOf(
+                        0xFF4FC3F7.toInt(), // 亮蓝
+                        0xFF7C4DFF.toInt(), // 紫罗兰
+                        0xFFE040FB.toInt(), // 品红
+                        0xFFFF4081.toInt()  // 粉红
+                    ),
+                    floatArrayOf(0f, 0.45f, 0.75f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            canvas.drawCircle(cx, cy, r, orbPaint)
+            // 底部内 glow：一圈淡淡的亮边，让球有厚度
+            val glowPaint = Paint().apply {
+                isAntiAlias = true
+                style = Paint.Style.STROKE
+                strokeWidth = r * 0.28f
+                shader = RadialGradient(
+                    cx, cy, r,
+                    intArrayOf(0x00FFFFFF, 0x33FFFFFF),
+                    floatArrayOf(0.72f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            canvas.drawCircle(cx, cy, r - glowPaint.strokeWidth / 2f, glowPaint)
+            // 左上角高光：白色径向渐变椭圆，玻璃球的灵魂
+            val gloss = Paint().apply {
+                isAntiAlias = true
+                shader = RadialGradient(
+                    cx - r * 0.38f, cy - r * 0.45f, r * 0.75f,
+                    intArrayOf(0xD9FFFFFF.toInt(), 0x00FFFFFF),
+                    floatArrayOf(0f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            canvas.drawOval(
+                RectF(cx - r * 0.85f, cy - r * 0.9f, cx + r * 0.15f, cy - r * 0.05f),
+                gloss
             )
+            // 小亮点：高光里再点一个更亮的小圆
+            glossPaint.alpha = 200
+            canvas.drawCircle(cx - r * 0.38f, cy - r * 0.48f, r * 0.13f, glossPaint)
             canvas.drawCircle(cx, cy, r, strokePaint)
-            // 相机图形：机身圆角矩形 + 镜头圆圈 + 取景器小凸起
-            val d = resources.displayMetrics.density
-            val bw = 26f * d
-            val bh = 18f * d
-            val left = cx - bw / 2
-            val top = cy - bh / 2 + 1f * d
-            canvas.drawRoundRect(RectF(left, top, left + bw, top + bh), 4f * d, 4f * d, glyphPaint)
-            canvas.drawCircle(cx, cy + 1f * d, 5.5f * d, lensPaint)
-            canvas.drawLine(cx - 5f * d, top, cx - 3f * d, top - 3f * d, glyphPaint)
-            canvas.drawLine(cx - 3f * d, top - 3f * d, cx + 3f * d, top - 3f * d, glyphPaint)
-            canvas.drawLine(cx + 3f * d, top - 3f * d, cx + 5f * d, top, glyphPaint)
         }
     }
 
@@ -636,6 +659,10 @@ class SnapAccessibilityService : AccessibilityService() {
      *     松手时把窗口移到手指位置并存 prefs。
      *   · 没动过、<200ms → 点按（等 300ms 看双击）。
      *   · 400ms 不动 → 长按（震一下，发长按动作）。
+     * v6.0：补了一个点按死区——之前点按只认“没动过且 <200ms”，
+     * 手指稍微抖一下（动了 10–60dp）就既不算点按、也不算滑动、
+     * 也不算拖动，松手时什么动作都不发，用户看到的就是“点了没反应”。
+     * 现在：没确认拖动、位移 <60dp、<500ms 都算点按（弹回原位再发动作）。
      * - “长按后拖动”模式：球只在长按 400ms 抓住后才跟手；没抓住之前
      *   快甩永远不移球；抓住后松手没动 → 发长按动作，动了 → 只移动不发动作。
      */
@@ -833,8 +860,11 @@ class SnapAccessibilityService : AccessibilityService() {
                                 )
                             }
                             // 直接拖动模式：长按动作在 400ms 时已经发了，这里不再发
-                        } else if (!moved && duration < 200) {
-                            // 点按：看 300ms 内有没有第二下
+                        } else if (!dragConfirmed && distDp < 60f && duration < 500) {
+                            // 点按：看 300ms 内有没有第二下。
+                            // v6.0：不要求“一点都没动”——手指抖 10–60dp 也算点按，
+                            // 之前这个条件是 !moved && duration < 200，抖一下就掉进
+                            // 死区、什么动作都不发（“点了没反应”的头号原因）。
                             springTranslationBack()
                             if (upTime - lastTapUpTime < 300) {
                                 pendingSingleTap?.let { mainHandler.removeCallbacks(it) }
@@ -919,6 +949,7 @@ class SnapAccessibilityService : AccessibilityService() {
     private fun runBallAction(action: SnapPrefs.BallAction) {
         when (action) {
             SnapPrefs.BallAction.FULL_COPY -> doScreenshotAndCopy()
+            SnapPrefs.BallAction.FULL_SHOT_ONLY -> doScreenshotOnly()
             SnapPrefs.BallAction.DRAW_RECT -> showCropOverlay(null)
             SnapPrefs.BallAction.OPEN_CLIPBOARD -> showClipboardOverlay()
             SnapPrefs.BallAction.PIN_LAST -> {
@@ -1133,13 +1164,29 @@ class SnapAccessibilityService : AccessibilityService() {
         }, 250)
     }
 
-    /** 默认路径：root 截完直接复制 + 出悬浮小图，当前 App 不被打断。 */
+    /** 默认路径：root 截完直接复制 + 出悬浮小图，当前 App 不被打断。
+     * v6.0：截屏 tab 里“截全屏后自动复制”关掉时，这里只出小图、不复制，
+     * 复制由小图上的“复制”按钮决定（默认开着，老行为不变）。 */
     private fun doScreenshotAndCopy() {
         captureScreenshotHidden { file ->
             if (file == null) {
                 Toast.makeText(this, "截屏失败，请检查 root 权限", Toast.LENGTH_SHORT).show()
             } else {
-                ScreenshotHelper.copyImageToClipboard(this, file)
+                if (SnapPrefs.autoCopyAfterShot(this)) {
+                    ScreenshotHelper.copyImageToClipboard(this, file)
+                }
+                showFloatingThumbnail(file)
+            }
+        }
+    }
+
+    /** v6.0：只截屏，不复制、不进剪贴板历史，只出悬浮小图——
+     * 小图上的“复制”按钮点了才复制。 */
+    private fun doScreenshotOnly() {
+        captureScreenshotHidden { file ->
+            if (file == null) {
+                Toast.makeText(this, "截屏失败，请检查 root 权限", Toast.LENGTH_SHORT).show()
+            } else {
                 showFloatingThumbnail(file)
             }
         }
@@ -1172,7 +1219,8 @@ class SnapAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** v4.0 小圆角药丸按钮（裁剪底栏用）：36dp 高、12sp、18dp 圆角。 */
+    /** v4.0 小圆角药丸按钮（裁剪底栏用）：40dp 高、12sp、18dp 圆角。
+     * v6.0：36dp → 40dp，手指更好点中。 */
     private fun pillButton(label: String, onClick: () -> Unit): Button {
         return Button(this).apply {
             text = label
@@ -1187,7 +1235,7 @@ class SnapAccessibilityService : AccessibilityService() {
             }
             background = bg
             setPadding(dp(12), 0, dp(12), 0)
-            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
                 marginStart = dp(4)
                 marginEnd = dp(4)
             }
@@ -1196,7 +1244,7 @@ class SnapAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 悬浮小图：120x180dp 左下角，可拖动；下面一排 7 个 40dp 小格，
+     * 悬浮小图：120x180dp 左下角，可拖动；下面一排 7 个 44dp 小格，
      * 每个是 28dp 线条图标 + 下面 10sp 文字（复制 / 裁剪 / 钉住 / 分享 /
      * 保存 / 识别 / 关闭），一排全摆下，不用横滑。
      * 点外面（ACTION_OUTSIDE）就关，5 秒不动也关，碰它一下就重新计时。
@@ -1237,7 +1285,8 @@ class SnapAccessibilityService : AccessibilityService() {
                         orientation = LinearLayout.VERTICAL
                         gravity = Gravity.CENTER_HORIZONTAL
                         setPadding(dp(2), dp(2), dp(2), dp(2))
-                        layoutParams = LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.WRAP_CONTENT)
+                        // v6.0：格子 40dp → 44dp，手指更好点中
+                        layoutParams = LinearLayout.LayoutParams(dp(44), ViewGroup.LayoutParams.WRAP_CONTENT)
                         isClickable = true
                         setOnClickListener {
                             resetThumbnailTimer()
@@ -1270,9 +1319,38 @@ class SnapAccessibilityService : AccessibilityService() {
                 container.addView(image)
                 container.addView(bar)
 
+                // v6.0：小图外面再包一层 FrameLayout，右上角放一个 28dp 的 ✕，
+                // 点一下马上关（不用再到底下一排找“关闭”）。✕ 压在图片右上角，
+                // 不占一排按钮的位置。窗口的根换成这一层，拖动和点外面关都走它。
+                val thumbRoot = FrameLayout(this).apply {
+                    addView(
+                        container,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    )
+                }
+                val thumbClose = TextView(this).apply {
+                    text = "✕"
+                    textSize = 14f
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    val bg = android.graphics.drawable.GradientDrawable().apply {
+                        setColor(0xCC1E1E1E.toInt())
+                        shape = android.graphics.drawable.GradientDrawable.OVAL
+                    }
+                    background = bg
+                    layoutParams = FrameLayout.LayoutParams(dp(28), dp(28)).apply {
+                        gravity = Gravity.TOP or Gravity.END
+                    }
+                    setOnClickListener { closeThumbnailAnimated() }
+                }
+                thumbRoot.addView(thumbClose)
+
                 // 点外面就关：窗口本身只有小图大，FLAG_WATCH_OUTSIDE_TOUCH
                 // 会把窗口外的点按以 ACTION_OUTSIDE 送进来。
-                container.setOnTouchListener { _, event ->
+                thumbRoot.setOnTouchListener { _, event ->
                     if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
                         closeThumbnailAnimated()
                         true
@@ -1312,7 +1390,7 @@ class SnapAccessibilityService : AccessibilityService() {
                                 params.x = (params.x + dx).toInt()
                                 params.y = (params.y - dy).toInt()
                                 try {
-                                    windowManager.updateViewLayout(container, params)
+                                    windowManager.updateViewLayout(thumbRoot, params)
                                 } catch (_: Exception) {
                                 }
                                 downRawX = event.rawX
@@ -1330,10 +1408,10 @@ class SnapAccessibilityService : AccessibilityService() {
                     }
                 }
                 try {
-                    windowManager.addView(container, params)
-                    thumbnailView = container
+                    windowManager.addView(thumbRoot, params)
+                    thumbnailView = thumbRoot
                     // 从底部弹簧滑入
-                    animateAppear(container, slideUpFromDp = 80)
+                    animateAppear(thumbRoot, slideUpFromDp = 80)
                     resetThumbnailTimer()
                 } catch (_: Exception) {
                     bitmap.recycle()
@@ -1482,7 +1560,10 @@ class SnapAccessibilityService : AccessibilityService() {
      * - 双指捏合缩放（ScaleGestureDetector）；四个角拖着改大小
      *   （24dp 触点，平时隐藏，点一下内容才出现；图片按比例改，
      *   文字只改宽、高度自适应换行）。
-     * - 透明度仍按存着的 pinOpacity 画，不再给 UI 调。
+     * - v4.0：透明度按存着的 pinOpacity 画，不再给 UI 调。
+     * v6.0：钉住改成完全不透明——之前图片 alpha 只有 0.85，
+     * 盖在花花绿绿的屏幕上整张图都发灰、看不清；现在 alpha = 1f，
+     * pinOpacity 那套（SnapPrefs 里的 KEY_PIN_OPACITY）直接删了。
      */
     fun pinImage(file: File) {
         closePin()
@@ -1500,7 +1581,9 @@ class SnapAccessibilityService : AccessibilityService() {
                 val image = ImageView(this).apply {
                     setImageBitmap(bitmap)
                     scaleType = ImageView.ScaleType.FIT_CENTER
-                    alpha = SnapPrefs.pinOpacity(this@SnapAccessibilityService)
+                    // v6.0：钉住的图完全不透明（之前是 pinOpacity 默认 0.85，
+                    // 盖在别的 App 上发灰、看不清）
+                    alpha = 1f
                 }
                 showPin(image, w, h, aspect, isText = false)
             }
@@ -1540,11 +1623,12 @@ class SnapAccessibilityService : AccessibilityService() {
         content.layoutParams = FrameLayout.LayoutParams(contentW, contentH)
         root.addView(content)
 
-        // 四个角的改大小手柄：24dp 触点、中间 8dp 小白点，平时隐藏
+        // 四个角的改大小手柄：32dp 触点（v6.0：之前 24dp，手指不好捏）、
+        // 中间 8dp 小白点，平时隐藏
         pinHandles = mutableListOf()
         fun addPinCornerHandle(gravity: Int, adjustLeft: Boolean, adjustTop: Boolean) {
             val handle = FrameLayout(this).apply {
-                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24)).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(32), dp(32)).apply {
                     this.gravity = gravity
                 }
                 visibility = View.GONE
@@ -2000,7 +2084,7 @@ class SnapAccessibilityService : AccessibilityService() {
      *   之前顶部状态栏那一块框选不到）；框的 top 允许到 0。
      * - 顶部提示文字删掉（挡视线，用户已经知道怎么画框）。
      * - 底栏 5 个小圆角药丸按钮：取消 / 重选 / 识别文字 / 钉住 / 复制
-     *   （36dp 高、12sp、18dp 圆角）；识别和钉住在两种模式下都有。
+     *   （40dp 高、12sp、18dp 圆角）；识别和钉住在两种模式下都有。
      *
      * v5.0（用户实测：框顶到不了状态栏、底栏被盖住一半）：
      * - v4 的参数在真机上没生效：窗口被系统往下错了一截。
@@ -2288,11 +2372,18 @@ class SnapAccessibilityService : AccessibilityService() {
             val panel = clipboardPanelView
             val wrapper = clipboardWrapper
             if (clipboardClosing && wrapper != null) {
+                // v6.0：取消淡出时把代次 +1，旧的结束回调发现代次对不上
+                // 就不删 view——之前只 cancel 动画，结束回调照样可能跑，
+                // 刚重开的面板会被它顺手删掉（点了打开、面板一闪就没了）。
+                clipboardDismissGen++
                 wrapper.animate().cancel()
                 wrapper.alpha = 1f
                 wrapper.scaleX = 1f
                 wrapper.scaleY = 1f
                 clipboardClosing = false
+                // v6.0：关闭前面板被 shutdown() 停了刷新、注销了广播，
+                // 重开要恢复它，不然面板开着也不会实时刷新了。
+                panel?.cancelClose()
             }
             panel?.refresh()
             return
@@ -2384,10 +2475,10 @@ class SnapAccessibilityService : AccessibilityService() {
             }
             wrapper.addView(dragBar)
 
-            // 4 个角的改大小触点：20dp 触摸区，中间 8dp 小圆点
+            // 4 个角的改大小触点：32dp 触摸区（v6.0：之前 20dp，手指不好捏），中间 8dp 小圆点
             fun addCornerHandle(gravity: Int, adjustLeft: Boolean, adjustTop: Boolean) {
                 val handle = FrameLayout(this).apply {
-                    layoutParams = FrameLayout.LayoutParams(dp(20), dp(20)).apply {
+                    layoutParams = FrameLayout.LayoutParams(dp(32), dp(32)).apply {
                         this.gravity = gravity
                     }
                 }
@@ -2462,9 +2553,19 @@ class SnapAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * v6.0：关闭闪一下的修法——
+     * ① 先调面板的 shutdown()：注销剪贴板广播、拦住还没回来的刷新，
+     *    之前淡出播着、广播一到就 rebuild，内容在淡出里重排，肉眼就是闪一下；
+     * ② 只淡出、不缩放：之前 animateDismiss 连 alpha 带 scale 一起缩到 0.85，
+     *    整块面板边缘抖一下，看着也像闪；现在只淡 alpha，150ms；
+     * ③ 结束回调按代次校验（clipboardDismissGen），重开过的面板不会被旧回调删掉；
+     * ④ clipboardClosing 防重复关。
+     */
     private fun closeClipboardOverlay(animated: Boolean = true) {
         val wrapper = clipboardWrapper ?: return
         if (clipboardClosing) return
+        clipboardPanelView?.shutdown()
         if (!animated) {
             clipboardClosing = false
             safeRemoveView(wrapper)
@@ -2473,14 +2574,21 @@ class SnapAccessibilityService : AccessibilityService() {
             return
         }
         clipboardClosing = true
-        animateDismiss(wrapper) {
-            clipboardClosing = false
-            if (clipboardWrapper == wrapper) {
-                safeRemoveView(wrapper)
-                clipboardWrapper = null
-                clipboardPanelView = null
+        val gen = ++clipboardDismissGen
+        wrapper.animate()
+            .alpha(0f)
+            .setDuration(150)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                if (gen != clipboardDismissGen) return@withEndAction
+                clipboardClosing = false
+                if (clipboardWrapper == wrapper) {
+                    safeRemoveView(wrapper)
+                    clipboardWrapper = null
+                    clipboardPanelView = null
+                }
             }
-        }
+            .start()
     }
 
     // ---------- OCR / 扫码结果 overlay（v3.0 item 5：分词 chips） ----------
@@ -2556,15 +2664,6 @@ class SnapAccessibilityService : AccessibilityService() {
             (value * resources.displayMetrics.density).toInt()
     }
 
-    /** 把文字放进系统剪贴板但不弹“已复制” toast（调用方自己弹“已复制：xxx”）。 */
-    private fun copyTextSilent(text: String) {
-        try {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("SnapCopy", text))
-        } catch (_: Exception) {
-        }
-    }
-
     private fun showOcrResultBitmap(bitmap: Bitmap) {
         OcrHelper.recognizeAll(this, bitmap) { result ->
             closeOcrResult()
@@ -2614,8 +2713,11 @@ class SnapAccessibilityService : AccessibilityService() {
                     card.addView(openBtn)
                 }
             }
-            // v3.0 item 5：词片。点一个词 = 立刻复制它（toast“已复制：xxx”），
-            // 同时把它选上（变蓝）；多点几个就多选，底栏“复制已选 (n)”一次全拷。
+            // v6.0：词片不再点一下就复制——点词只切换选中（变蓝），
+            // 复制只由底栏“复制已选”做（点复制才拷走）。
+            // 滑动连选：按住一个词上下左右滑，滑过的词按阅读顺序
+            // （词的下标顺序）成段选中；轻点一个词 = 单独切换它。
+            // 长按也不复制。
             val words = result.text?.let { OcrHelper.segmentWords(it) } ?: emptyList()
             val selected = mutableSetOf<Int>()
             var copySelectedBtn: Button? = null
@@ -2631,7 +2733,20 @@ class SnapAccessibilityService : AccessibilityService() {
                     cornerRadius = dp(16).toFloat()
                 }
             }
+            fun applySelection() {
+                chips.forEachIndexed { idx, chip ->
+                    chip.background = chipBackground(selected.contains(idx))
+                }
+                refreshCopySelectedLabel()
+            }
             if (words.isNotEmpty()) {
+                val selectHint = TextView(this).apply {
+                    text = "点词选中 · 按住一个词上下左右滑动可以连选，点“复制已选”才复制"
+                    textSize = 12f
+                    setTextColor(0x8CFFFFFF.toInt())
+                    setPadding(0, 0, 0, dp(8))
+                }
+                card.addView(selectHint)
                 val scroll = ScrollView(this).apply {
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, dp(260)
@@ -2645,21 +2760,76 @@ class SnapAccessibilityService : AccessibilityService() {
                         setTextColor(Color.WHITE)
                         background = chipBackground(false)
                         setPadding(dp(12), dp(6), dp(12), dp(6))
-                        setOnClickListener {
-                            copyTextSilent(word)
-                            Toast.makeText(
-                                this@SnapAccessibilityService,
-                                "已复制：$word",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                            if (selected.contains(index)) selected.remove(index)
-                            else selected.add(index)
-                            background = chipBackground(selected.contains(index))
-                            refreshCopySelectedLabel()
-                        }
+                        // 没有点击监听——选中全由下面 FlowLayout 的触摸处理接管，
+                        // 点词不会再触发任何复制
                     }
                     chips.add(chip)
                     flow.addView(chip)
+                }
+                // 滑动连选：DOWN 落在哪个词上就以它为锚点；滑出 12dp 就开始
+                // 成段选（锚点 ↔ 手指下的词，中间全选上）；松手时没滑过
+                // 就是轻点，单独切换那个词。注意：词片区域的滑动现在归连选，
+                // 词太多要翻页时，从词和词之间的空隙（或标题区）拖动来滚。
+                var anchorIndex: Int? = null
+                var dragSelecting = false
+                var downX = 0f
+                var downY = 0f
+                fun chipIndexAt(x: Float, y: Float): Int? {
+                    for (i in chips.indices) {
+                        val c = chips[i]
+                        if (x >= c.left && x <= c.right && y >= c.top && y <= c.bottom) return i
+                    }
+                    return null
+                }
+                flow.setOnTouchListener { _, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            anchorIndex = chipIndexAt(event.x, event.y)
+                            downX = event.x
+                            downY = event.y
+                            dragSelecting = false
+                            anchorIndex != null
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val anchor = anchorIndex ?: return@setOnTouchListener false
+                            val moved = kotlin.math.hypot(event.x - downX, event.y - downY)
+                            if (!dragSelecting && moved < dp(12)) {
+                                return@setOnTouchListener true
+                            }
+                            if (!dragSelecting) {
+                                dragSelecting = true
+                                scroll.requestDisallowInterceptTouchEvent(true)
+                            }
+                            val current = chipIndexAt(event.x, event.y)
+                                ?: return@setOnTouchListener true
+                            val from = minOf(anchor, current)
+                            val to = maxOf(anchor, current)
+                            selected.clear()
+                            selected.addAll(from..to)
+                            applySelection()
+                            true
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            val anchor = anchorIndex
+                            val wasDragging = dragSelecting
+                            anchorIndex = null
+                            dragSelecting = false
+                            scroll.requestDisallowInterceptTouchEvent(false)
+                            if (anchor != null && !wasDragging) {
+                                if (selected.contains(anchor)) selected.remove(anchor)
+                                else selected.add(anchor)
+                                applySelection()
+                            }
+                            true
+                        }
+                        MotionEvent.ACTION_CANCEL -> {
+                            anchorIndex = null
+                            dragSelecting = false
+                            scroll.requestDisallowInterceptTouchEvent(false)
+                            true
+                        }
+                        else -> true
+                    }
                 }
                 scroll.addView(flow)
                 card.addView(scroll)
