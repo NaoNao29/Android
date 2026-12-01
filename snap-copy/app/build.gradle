@@ -12,8 +12,16 @@ android {
         applicationId 'com.naonao.snapcopy'
         minSdk 28
         targetSdk 35
-        versionCode 8
-        versionName '8.0'
+        versionCode 9
+        versionName '9.0'
+        // v9.0 瘦身：只留 arm64-v8a（用户是一加 15，arm64），ML Kit
+        // 的 pipeline .so 本来 4 个 ABI 共 41MB，只留 arm64 就省 30MB。
+        // 不做 ABI 分包，仍是单个 APK。
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+        // v9.0 瘦身：只留中英文资源，库里别的语言资源全部剥掉。
+        resConfigs "en", "zh"
     }
 
     buildTypes {
@@ -21,7 +29,12 @@ android {
             minifyEnabled false
         }
         debug {
-            minifyEnabled false
+            // v9.0 瘦身：debug 也开 R8 + 资源压缩。只缩库代码和无用资源，
+            // 我们自己的类在 proguard-rules.pro 里全 keep（Xposed hook、
+            // 无障碍服务、反射字段都不能被改名/删掉），见 proguard-rules.pro。
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
 
@@ -59,9 +72,13 @@ dependencies {
     implementation("dev.chrisbanes.haze:haze:1.6.10")
 
     // OCR：ML Kit 中文识别（离线捆绑模型，不用联网下载）。
-    // 两个 artifact 都在 Google Maven 上实测存在（2026-11-30 查 dl.google.com 返回 200）：
-    // text-recognition-chinese 16.0.1（release 16.0.1）、text-recognition 16.0.1。
-    implementation("com.google.mlkit:text-recognition:16.0.1")
+    // v9.0 瘦身：只留 chinese 一个。旧版还声明了拉丁 text-recognition:16.0.1，
+    // 但代码里只用 ChineseTextRecognizerOptions（OcrHelper.kt），
+    // LatinTextRecognizerOptions 全工程没出现过、dex 里也没有它的类；
+    // chinese 那个 artifact 自己带 text-recognition-bundled-common
+    // （TextRecognition API 类在那里面，不依赖拉丁包），且中文识别器
+    // 本来就认拉丁字母。删掉拉丁包只丢它那份 Latn 模型文件（约 0.4MB），
+    // 识别功能不受影响。POM 已核对：chinese 的依赖里没有 text-recognition。
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 
     // 扫二维码：ZXing core，Maven Central 实测存在（2026-11-30 查 repo1 返回 200）。
