@@ -193,7 +193,10 @@ class MainActivity : ComponentActivity() {
                 .append(if (Permissions.isLsposedInstalled(this)) "是" else "否").append("\n")
             sb.append("光标开关：")
                 .append(if (SnapPrefs.isCursorEnabled(this)) "开" else "关")
-                .append("，速度：").append(SnapPrefs.cursorDurationMs(this)).append("ms\n")
+                .append("，速度：").append(SnapPrefs.cursorSpeedMsPer100px(this))
+                .append("ms/100px，最短：").append(SnapPrefs.cursorMinMs(this))
+                .append("ms，最长：").append(SnapPrefs.cursorMaxMs(this))
+                .append("ms，插值：").append(SnapPrefs.cursorInterpolator(this).label).append("\n")
             sb.append("测试模式：").append(if (SnapPrefs.isCursorTestMode()) "开" else "关").append("\n")
             sb.append("配置文件 /data/local/tmp/snapcopy_cursor.json：\n")
             sb.append(diag?.configJson ?: "读不到（hook 将用默认：开启，120ms）").append("\n")
@@ -423,6 +426,34 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // v6.0：截全屏后自动复制。开着 = 老行为（截完直接复制 + 出小图）；
+            // 关掉 = 只截屏出小图、不复制，复制由小图上的“复制”按钮决定。
+            // 也可以给悬浮球手势绑“截全屏（不复制）”，效果一样。
+            DarkGlassCard(hazeState = hazeState) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    var autoCopy by remember { mutableStateOf(SnapPrefs.autoCopyAfterShot(this@MainActivity)) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("截全屏后自动复制", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        Switch(
+                            checked = autoCopy,
+                            onCheckedChange = {
+                                autoCopy = it
+                                SnapPrefs.setAutoCopyAfterShot(this@MainActivity, it)
+                            }
+                        )
+                    }
+                    Text(
+                        "关掉时，截全屏只出悬浮小图、不复制，点小图上的“复制”才拷走；打开时截完直接复制（以前的样子）。改完立即生效。",
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.6f)
+                    )
+                }
+            }
+
             DarkGlassCard(hazeState = hazeState) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("悬浮球", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
@@ -586,7 +617,7 @@ class MainActivity : ComponentActivity() {
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                "v4.0 · 截屏只存私有缓存，不进相册",
+                "v6.0 · 截屏只存私有缓存，不进相册",
                 fontSize = 12.sp,
                 color = Color.White.copy(alpha = 0.45f)
             )
@@ -746,7 +777,10 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun CursorTab(hazeState: HazeState, hookApps: List<HookApp>) {
         var cursorEnabled by remember { mutableStateOf(SnapPrefs.isCursorEnabled(this)) }
-        var cursorDuration by remember { mutableStateOf(SnapPrefs.cursorDurationMs(this).toFloat()) }
+        var cursorSpeed by remember { mutableStateOf(SnapPrefs.cursorSpeedMsPer100px(this).toFloat()) }
+        var cursorMin by remember { mutableStateOf(SnapPrefs.cursorMinMs(this).toFloat()) }
+        var cursorMax by remember { mutableStateOf(SnapPrefs.cursorMaxMs(this).toFloat()) }
+        var cursorInterp by remember { mutableStateOf(SnapPrefs.cursorInterpolator(this)) }
         var diag by remember { mutableStateOf<CursorDiag?>(null) }
         var testMode by remember { mutableStateOf(SnapPrefs.isCursorTestMode()) }
         @Suppress("UNUSED_VARIABLE")
@@ -789,19 +823,65 @@ class MainActivity : ComponentActivity() {
                         color = Color.White.copy(alpha = 0.6f)
                     )
                     Text(
-                        "用法：先在 LSPosed 里启用 SnapCopy，勾选要生效的 App（或全选），重启一次。之后这里的开关和速度滑杆改完就生效，不用再重启。",
+                        "用法：先在 LSPosed 里启用 SnapCopy，勾选要生效的 App（或全选），重启一次。之后这里的开关和参数改完就生效，不用再重启。",
                         fontSize = 13.sp,
                         color = Color.White.copy(alpha = 0.6f)
                     )
-                    Text("滑动速度：${cursorDuration.toInt()}ms（60–250）", fontSize = 14.sp, color = Color.White)
-                    Slider(
-                        value = cursorDuration,
-                        onValueChange = {
-                            cursorDuration = it
-                            SnapPrefs.setCursorDurationMs(this@MainActivity, it.toInt())
-                        },
-                        valueRange = 60f..250f
+                    // v6.0：固定时长滑杆改成按速度算——以前是固定 120ms，
+                    // 光标挪得近也要滑满 120ms（显得拖沓），挪得远 120ms 就滑完
+                    // （显得一跳），所以一下快一下慢。现在时长 = 距离÷100×速度，
+                    // 再夹在最短/最长之间，不管挪多远，滑的速度都是一样的。
+                    Text(
+                        "为什么之前一下快一下慢：以前是固定时长。短距离也得滑满 120ms（慢吞吞），长距离 120ms 就滑完（一跳一跳）。现在按速度算，不管多远滑的速度都一样。",
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.6f)
                     )
+                    Text("速度：${cursorSpeed.toInt()}ms / 100px（20–200，越小越快）", fontSize = 14.sp, color = Color.White)
+                    Slider(
+                        value = cursorSpeed,
+                        onValueChange = {
+                            cursorSpeed = it
+                            SnapPrefs.setCursorSpeedMsPer100px(this@MainActivity, it.toInt())
+                        },
+                        valueRange = 20f..200f
+                    )
+                    Text("最短时长：${cursorMin.toInt()}ms（40–200）", fontSize = 14.sp, color = Color.White)
+                    Slider(
+                        value = cursorMin,
+                        onValueChange = {
+                            cursorMin = it
+                            SnapPrefs.setCursorMinMs(this@MainActivity, it.toInt())
+                        },
+                        valueRange = 40f..200f
+                    )
+                    Text("最长时长：${cursorMax.toInt()}ms（100–500）", fontSize = 14.sp, color = Color.White)
+                    Slider(
+                        value = cursorMax,
+                        onValueChange = {
+                            cursorMax = it
+                            SnapPrefs.setCursorMaxMs(this@MainActivity, it.toInt())
+                        },
+                        valueRange = 100f..500f
+                    )
+                    Text("插值方式", fontSize = 14.sp, color = Color.White)
+                    SnapPrefs.CursorInterpolator.values().forEach { interp ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    cursorInterp = interp
+                                    SnapPrefs.setCursorInterpolator(this@MainActivity, interp)
+                                }
+                                .padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(interp.label, fontSize = 15.sp, color = Color.White)
+                            if (interp == cursorInterp) {
+                                Text("✓", fontSize = 15.sp, color = Color(0xFF0A84FF))
+                            }
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         DarkGlassButton(
                             text = "打开 LSPosed",
