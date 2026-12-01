@@ -114,12 +114,17 @@ object ScreenshotHelper {
     }
 
     /** 把文字放到剪贴板。v5.0：同样发广播，面板收到就刷新（会把这段
-     * 文字当临时卡片显示在最前面）。 */
+     * 文字当临时卡片显示在最前面）。
+     * v6.0：同时记进剪贴板历史——之前只放系统剪贴板、不写历史，
+     * OCR 复制出来的文字在面板里只是一条临时卡片，再拷别的东西就没了，
+     * 用户以为“OCR 复制的文字没进剪贴板记录”。现在每次文字复制都
+     * 调 addText（里面自带去重，一模一样的文字不重复存）。 */
     fun copyTextToClipboard(context: Context, text: String): Boolean {
         return try {
             val clipboard =
                 context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("SnapCopy", text))
+            ClipboardHistory.addText(context, text)
             notifyClipboardChanged(context)
             Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
             true
