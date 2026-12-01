@@ -81,6 +81,13 @@ object ScreenshotHelper {
      * ACTION_CLIPBOARD_CHANGED 广播，打开的剪贴板面板收到就立刻刷新。
      */
     fun copyImageToClipboard(context: Context, file: File, saveHistory: Boolean = true): Boolean {
+        // v7.0：每次复制都记一条——一次截图复制如果在这里出现两次，
+        // 说明上游（球手势 / 广播）触发了两次，问题在触发层不在去重层。
+        android.util.Log.i(
+            "SnapCopyHistory",
+            "copyImageToClipboard: ${file.name} saveHistory=$saveHistory " +
+                "at=${System.currentTimeMillis()}"
+        )
         return try {
             val uri = uriFor(context, file)
             val clip = ClipData.newUri(context.contentResolver, "screenshot", uri)
@@ -266,6 +273,24 @@ object ScreenshotHelper {
             }
             context.startActivity(
                 Intent.createChooser(intent, "分享截图")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            Toast.makeText(context, "分享失败：${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** v7.0：分享文字（OCR 结果页的“分享”用）。只调系统分享面板，
+     * 不写剪贴板、不进剪贴板历史——分享不是复制。 */
+    fun shareText(context: Context, text: String) {
+        try {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(
+                Intent.createChooser(intent, "分享文字")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
         } catch (e: Exception) {
