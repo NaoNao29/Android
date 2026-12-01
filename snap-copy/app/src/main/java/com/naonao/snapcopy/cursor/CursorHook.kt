@@ -6,6 +6,7 @@ import android.animation.ValueAnimator
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.graphics.drawable.Drawable
+import android.os.SystemClock
 import android.text.InputType
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
@@ -29,62 +30,87 @@ import java.util.WeakHashMap
  * Editor.updateCursorPosition(top, bottom, horizontal) 每次算好位置后给它定边界，
  * drawCursor 再把它画出来。我们只 hook 住这个方法，在原方法跑完后，
  * 把系统光标 Drawable 的边界从旧位置插值滑到新位置，每帧 invalidate 一下。
- * 颜色、粗细、闪烁都还是系统自己的，所以不会出现两条光标打架。
+ * 颜色、闪烁都还是系统自己的，所以不会出现两条光标打架。
  *
- * v6.0：动画改成按速度算时长（用户说之前一下快一下慢）。
- * 固定时长的毛病：短距离也得滑满 120ms（显得拖沓）、长距离 120ms
- * 就滑完（显得一跳一跳）——同样一个时长，距离不同体感速度就不同。
- * 现在：时长 = 光标要滑的距离 ÷ 100 × 速度（ms/100px），
- * 再夹在最短/最长之间；速度、上下限、插值方式都在 App 光标页里可调，
- * 配置还是走 /data/local/tmp/snapcopy_cursor.json（App 改完就重写）。
+ * v7.0 重新整理（用户纠正：不要画出来的光标，要真实系统光标滑得像
+ * iOS 微信插件那个一样；光标页滑杆也改成微信插件那套：时长 + 宽度）：
  *
- * v4.0 重新整理（v1–v3 全都没效果，逐个环节排障）：
+ * (a) 闪烁打架：系统光标每 500ms 闪一次（Editor 的 Blink runnable，
+ *     shouldRenderCursor() 按 (uptime - mShowCursor) % 1000 < 500 决定显隐，
+ *     mShowCursor 由 makeBlink() 刷新）。动画滑到一半正好撞上一次熄灭，
+ *     看起来就是一顿一顿。动画进行时把 mRenderCursorRegardlessTiming
+ *     置 true（AOSP 里这个标志让 shouldRenderCursor() 直接返回 true，
+ *     不看时间），并每帧刷新 mShowCursor = uptimeMillis()，光标在滑动
+ *     全程保持亮着；动画一结束就把标志还原并调 makeBlink() 恢复正常闪烁。
  *
- * (a) 配置通道：只读 /data/local/tmp/snapcopy_cursor.json（App 改开关/速度、
- *     打开 App、开机时都会经 su 写一份，chmod 644）。v2/v3 还读的
- *     /sdcard/Android/data/com.naonao.snapcopy/files/cursor.json 在
- *     Android 11+ 分区存储下别的 App 根本读不到，hook 里已彻底删掉这条路。
- *     读不到文件时回退 XSharedPreferences，再读不到默认开启（速度 60ms/100px，
- *     最短 60ms，最长 250ms，减速插值）。
- *     marker 文件也只写 /data/local/tmp（snapcopy_hook_<包名>.txt），
- *     /sdcard 那份同样删掉——App 经 su 读 /tmp 才能看到。
+ * (b) 一个 Editor 只留一个动画：打字快时 updateCursorPosition 连着触发，
+ *     新目标一来就取消旧动画，从当前正在画的边界（animatedBounds，
+ *     每帧都在更新）接着滑，绝不从上一个 stale 目标跳回去；同一目标
+ *     重复触发直接跳过，两个动画永远不会同时抢一个 Drawable。
  *
- * (b) 测试模式：/data/local/tmp/snapcopy_cursor_test 存在时，hook 不再跳过
- *     SnapCopy 自己（需在 LSPosed 作用域里也勾上 SnapCopy 本身），
- *     用户可以在 App 光标页的测试输入框里直接打字看光标滑不滑，
- *     把“LSPosed 根本没加载”和“ColorOS 的 Editor 不一样”区分开。
+ * (c) 每帧 invalidate：动画每一帧都 postInvalidate 光标所在的 TextView，
+ *     否则 View 只在文字变化时重画，滑动看起来是一格一格跳的。
  *
- * (c) 更多 hook 点（全部 try/catch、全部只记一次日志，绝不刷屏）：
- *     updateCursorPosition 3 参 / 4 参（主路径，动画在这里）；
- *     Editor.drawCursor(Canvas) / drawCursor(Canvas, int)（如果 ColorOS
- *     调的是它，动画也在这里；调不到就只记一条“hook 失败”）；
- *     Editor.onDraw（只记日志，证明 Editor 在动）；
- *     TextView.onSelectionChanged(int, int)（只记日志，证明输入框在动）。
- *     光标 Drawable 的字段也多试几个：Editor 的 mDrawableForCursor /
- *     mCursorDrawable，TextView 的 mCursorDrawable / mDrawableForCursor，
- *     第一次拿到非空的记一条日志说清是哪个字段。
+ * (d) 时长：光标页的“时长”滑杆（40–300ms，默认 120ms）就是一次滑动的
+ *     基础时长；“宽度”滑杆（1–4dp，默认 2dp）直接改系统光标 Drawable
+ *     的 bounds 宽度（bounds.right = left + 宽度），是真实系统光标变粗，
+ *     不是画出来的。打字卡顿的修法见 durationFor：
+ *     距离 < 8px（一次按键只挪一个字宽）直接落位、不做动画；
+ *     距离 < 40px 且上一次移动在 150ms 内（正在连续打字）时长缩到 40ms；
+ *     只有大距离移动（点一下换位置、跨行）才用完整的滑杆时长滑过去。
+ *     v6 的速度/最短/最长改成内部默认值（60ms/100px、40ms、250ms），
+ *     不再摆在光标页上；插值选择保留，默认减速插值。
+ *     动画结束时把边界精确写到目标（带用户设的宽度），不留半像素偏差。
  *
- * (d) 密码框跳过，选区不为空（正在选文字）时跳过；默认路径不画自己的光标。
- *     自绘光标的备用方案本版不做——诊断 + 测试模式 + 多 hook 点就是本版
- *     给光标的交付物，用户按诊断里的步骤能定位到具体哪一环断了。
+ * (e) updateCursorPosition 不是 ColorOS 每次都调的路（比如点一下换位置
+ *     可能只调 onSelectionChanged）：TextView.onSelectionChanged 也接
+ *     同一个动画入口（从 TextView 的 mEditor 字段拿 Editor），
+ *     只动画真实 Drawable，不画自己的。两个入口都靠“同一目标跳过”
+ *     去重，不会重复开动画。
+ *
+ * (f) 配置通道不变：只读 /data/local/tmp/snapcopy_cursor.json
+ *     （App 改开关/滑杆、打开 App、开机时都会经 su 写一份，chmod 644），
+ *     读不到回退 XSharedPreferences，再读不到默认开启（时长 120ms、
+ *     宽度 2dp、减速插值）。/sdcard/Android/data 那条路在 Android 11+
+ *     分区存储下别的 App 根本读不到，v4 已彻底删掉。
+ *
+ * (g) 测试模式、诊断、marker 文件不变（见 v4/v6）：测试模式开着时不跳过
+ *     SnapCopy 自己；marker 只写 /data/local/tmp/snapcopy_hook_<包名>.txt。
+ *     密码框跳过，选区不为空（正在选文字）时跳过。
  */
 class CursorHook : IXposedHookLoadPackage {
 
     private val animators = WeakHashMap<Any, ValueAnimator>()
+    private val animTargets = WeakHashMap<Any, Rect>()
+    /** 每帧更新的当前边界：新动画从这里接着滑（不是 stale 的上一个目标）。 */
+    private val animatedBounds = WeakHashMap<Any, Rect>()
     private val lastBounds = WeakHashMap<Any, Rect>()
+    /** 每个 Editor 上一次移动的时间（ms），用来判断是不是在连续打字。 */
+    private val lastMoveTime = WeakHashMap<Any, Long>()
+    private val blinkSuppressed = WeakHashMap<Any, Boolean>()
 
-    /** v6.0：速度制——时长由距离和速度算出来，不再是固定值。 */
+    /** v7.0：时长 + 宽度（光标页两个滑杆）；速度/最短/最长只剩内部默认值。 */
     private data class CursorConfig(
         val enabled: Boolean,
+        val durationMs: Int,
+        val widthDp: Int,
         val speedMsPer100px: Int,
         val minMs: Int,
         val maxMs: Int,
         val interpolator: String
     ) {
-        /** 这次要滑的距离（px）对应多长动画：距离÷100×速度，夹在上下限之间。 */
-        fun durationFor(distancePx: Float): Long {
-            val raw = distancePx / 100f * speedMsPer100px
-            return raw.toLong().coerceIn(minMs.toLong(), maxMs.toLong())
+        /**
+         * 这次移动要多长动画。
+         * < 8px（一次按键只挪一个字宽）：直接落位，不做动画——这么小的
+         * 距离人眼看不出滑动，做动画反而卡；
+         * < 40px 且上一次移动在 150ms 内（正在连续打字）：缩到 40ms，
+         * 光标跟手，不会越滑越慢；
+         * 其他（点一下换位置、跨行）：用滑杆设的完整时长滑过去。
+         */
+        fun durationFor(distancePx: Float, sinceLastMs: Long): Long {
+            if (distancePx < 8f) return 0
+            if (distancePx < 40f && sinceLastMs < 150) return 40
+            return durationMs.toLong()
         }
 
         fun interpolator(): Interpolator = when (interpolator) {
@@ -119,7 +145,7 @@ class CursorHook : IXposedHookLoadPackage {
             return
         }
         var hookedUpdate = 0
-        var hookedDraw = 0
+        var hookedSelection = 0
         var hookedProbe = 0
         try {
             val editorClass = XposedHelpers.findClass(
@@ -148,22 +174,23 @@ class CursorHook : IXposedHookLoadPackage {
                     logOnce("$pkg:ucp${params.size}", "updateCursorPosition ${params.size} 参 hook 失败: $t")
                 }
             }
-            // 备用动画点：Editor.drawCursor（ColorOS 可能调它画光标）
+            // drawCursor 只做探针：证明 ColorOS 调不调它。不画自己的光标，
+            // 不动系统 Drawable 的 alpha（用户纠正：真实系统光标）。
             for (params in listOf(
                 arrayOf<Class<*>>(Canvas::class.java),
                 arrayOf<Class<*>>(Canvas::class.java, java.lang.Integer.TYPE)
             )) {
                 try {
                     XposedHelpers.findAndHookMethod(
-                        editorClass, "drawCursor", *params, cursorHook()
+                        editorClass, "drawCursor", *params,
+                        probeHook(pkg, "Editor.drawCursor")
                     )
-                    hookedDraw++
-                    logOnce("$pkg:draw${params.size}", "drawCursor ${params.size} 参已 hook（$pkg）")
+                    hookedProbe++
                 } catch (t: Throwable) {
                     logOnce("$pkg:drawfail${params.size}", "drawCursor ${params.size} 参 hook 失败: $t")
                 }
             }
-            // 只记日志的探针：证明 Editor / 输入框到底动没动
+            // 只记日志的探针：证明 Editor 到底动没动
             try {
                 XposedHelpers.findAndHookMethod(
                     editorClass, "onDraw", Canvas::class.java,
@@ -176,7 +203,9 @@ class CursorHook : IXposedHookLoadPackage {
         } catch (t: Throwable) {
             XposedBridge.log("SnapCopy CursorHook: hook Editor 失败 ($pkg): $t")
         }
-        // TextView.onSelectionChanged：打字/移动光标都会触发，只记日志
+        // v7.0：TextView.onSelectionChanged 也接动画入口——ColorOS 有些移动
+        // （比如点一下换位置）可能不调 updateCursorPosition，只调这里。
+        // 和主路径共用 animateCursorFor，靠“同一目标跳过”去重。
         try {
             val textViewClass = XposedHelpers.findClass(
                 "android.widget.TextView", lpparam.classLoader
@@ -185,17 +214,17 @@ class CursorHook : IXposedHookLoadPackage {
                 textViewClass, "onSelectionChanged",
                 Int::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType,
-                probeHook(pkg, "TextView.onSelectionChanged")
+                selectionHook()
             )
-            hookedProbe++
+            hookedSelection++
         } catch (t: Throwable) {
             logOnce("$pkg:selfail", "TextView.onSelectionChanged hook 失败: $t")
         }
-        if (hookedUpdate > 0 || hookedDraw > 0 || hookedProbe > 0) {
+        if (hookedUpdate > 0 || hookedSelection > 0 || hookedProbe > 0) {
             writeMarker(pkg)
             XposedBridge.log(
                 "SnapCopy CursorHook: 已加载到 $pkg " +
-                    "（updateCursorPosition x$hookedUpdate，drawCursor x$hookedDraw，探针 x$hookedProbe）"
+                    "（updateCursorPosition x$hookedUpdate，onSelectionChanged x$hookedSelection，探针 x$hookedProbe）"
             )
         }
     }
@@ -213,7 +242,26 @@ class CursorHook : IXposedHookLoadPackage {
         return object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 try {
-                    animateCursor(param)
+                    animateCursorFor(param.thisObject)
+                } catch (_: Throwable) {
+                    // 单个输入框出问题也不能影响打字
+                }
+            }
+        }
+    }
+
+    private fun selectionHook(): XC_MethodHook {
+        return object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                try {
+                    val textView = param.thisObject as? TextView ?: return
+                    val editor = try {
+                        XposedHelpers.getObjectField(textView, "mEditor")
+                    } catch (_: Throwable) {
+                        logOnce("noeditor", "TextView 没有 mEditor 字段，onSelectionChanged 动画入口不可用")
+                        return
+                    } ?: return
+                    animateCursorFor(editor)
                 } catch (_: Throwable) {
                     // 单个输入框出问题也不能影响打字
                 }
@@ -237,16 +285,15 @@ class CursorHook : IXposedHookLoadPackage {
 
     /**
      * 读配置：/data/local/tmp 的 JSON → XSharedPreferences → 默认
-     * （开启，速度 60ms/100px，最短 60ms，最长 250ms，减速插值）。
+     * （开启，时长 120ms，宽度 2dp，减速插值）。
      * 2 秒缓存一次，打字时不会每次按键都读文件。
-     * 兼容老 JSON（只有 durationMs 的）：当成速度用不上，直接走默认速度。
      */
     private fun loadConfig(): CursorConfig {
         val now = System.currentTimeMillis()
         val cached = cachedConfig
         if (cached != null && now - cachedAt < 2000) return cached
         val config = readConfigFromTmp() ?: readConfigFromXSharedPrefs()
-            ?: CursorConfig(true, 60, 60, 250, "decelerate")
+            ?: CursorConfig(true, 120, 2, 60, 40, 250, "decelerate")
         cachedConfig = config
         cachedAt = now
         return config
@@ -262,18 +309,25 @@ class CursorHook : IXposedHookLoadPackage {
                 text.contains("\"enabled\":false") -> false
                 else -> return null
             }
+            val durationMs = Regex("\"durationMs\":(\\d+)")
+                .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.coerceIn(40, 300) ?: 120
+            val widthDp = Regex("\"widthDp\":(\\d+)")
+                .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.coerceIn(1, 4) ?: 2
+            // 内部默认值（光标页不再摆出来）：速度 60ms/100px、最短 40ms、最长 250ms
             val speed = Regex("\"speedMsPer100px\":(\\d+)")
                 .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
                 ?.coerceIn(20, 200) ?: 60
             val minMs = Regex("\"minMs\":(\\d+)")
                 .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                ?.coerceIn(40, 200) ?: 60
+                ?.coerceIn(40, 200) ?: 40
             val maxMs = Regex("\"maxMs\":(\\d+)")
                 .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
                 ?.coerceIn(100, 500) ?: 250
             val interpolator = Regex("\"interpolator\":\"([a-z_]+)\"")
                 .find(text)?.groupValues?.getOrNull(1) ?: "decelerate"
-            CursorConfig(enabled, speed, minMs, maxMs, interpolator)
+            CursorConfig(enabled, durationMs, widthDp, speed, minMs, maxMs, interpolator)
         } catch (_: Exception) {
             null
         }
@@ -287,8 +341,10 @@ class CursorHook : IXposedHookLoadPackage {
             if (!prefs.file.exists()) return null
             CursorConfig(
                 prefs.getBoolean(SnapPrefs.KEY_CURSOR_ENABLED, false),
+                prefs.getInt(SnapPrefs.KEY_CURSOR_DURATION_MS, 120).coerceIn(40, 300),
+                prefs.getInt(SnapPrefs.KEY_CURSOR_WIDTH_DP, 2).coerceIn(1, 4),
                 prefs.getInt(SnapPrefs.KEY_CURSOR_SPEED_MS_PER_100PX, 60).coerceIn(20, 200),
-                prefs.getInt(SnapPrefs.KEY_CURSOR_MIN_MS, 60).coerceIn(40, 200),
+                prefs.getInt(SnapPrefs.KEY_CURSOR_MIN_MS, 40).coerceIn(40, 200),
                 prefs.getInt(SnapPrefs.KEY_CURSOR_MAX_MS, 250).coerceIn(100, 500),
                 prefs.getString(SnapPrefs.KEY_CURSOR_INTERPOLATOR, "decelerate") ?: "decelerate"
             )
@@ -297,10 +353,13 @@ class CursorHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun animateCursor(param: XC_MethodHook.MethodHookParam) {
+    /**
+     * 动画入口（updateCursorPosition 和 onSelectionChanged 共用）：
+     * 把真实系统光标 Drawable 的边界滑向它现在该在的位置。
+     */
+    private fun animateCursorFor(editor: Any) {
         val config = loadConfig()
         if (!config.enabled) return
-        val editor = param.thisObject
 
         val textView = try {
             XposedHelpers.getObjectField(editor, "mTextView") as? TextView
@@ -320,50 +379,134 @@ class CursorHook : IXposedHookLoadPackage {
         ) return
 
         val drawable = getCursorDrawable(editor, textView) ?: return
-        val target = Rect(drawable.bounds)
+        val widthPx = (config.widthDp * textView.resources.displayMetrics.density)
+            .toInt().coerceAtLeast(1)
+        // 目标边界：系统算好的位置，但宽度按用户设的宽度来写
+        // （真实系统光标变粗/变细，不是画出来的）。
+        val target = withWidth(Rect(drawable.bounds), widthPx)
 
-        // 第一次见到这个输入框：只记位置，不滑（避免打开键盘时光标从 0,0 飞过来）
-        val prev = lastBounds[editor]
+        // 第一次见到这个输入框：只记位置并把宽度写上，不滑
+        // （避免打开键盘时光标从 0,0 飞过来）。
+        val prev = animatedBounds[editor] ?: lastBounds[editor]
         if (prev == null) {
+            drawable.bounds = Rect(target)
+            animatedBounds[editor] = Rect(target)
             lastBounds[editor] = Rect(target)
+            lastMoveTime[editor] = SystemClock.uptimeMillis()
             return
         }
+        // 同一目标重复触发（updateCursorPosition 和 onSelectionChanged
+        // 都调了同一次移动）：直接跳过，不重复开动画。
+        if (animTargets[editor] == target) return
         val start = Rect(prev)
         if (start == target) return
 
-        // 打字快时取消上一次动画，从当前位置接着滑，不会越滑越慢
+        // 打字快时取消上一次动画，从当前正在画的边界接着滑，
+        // 不会从 stale 的上一个目标跳回去。
         animators[editor]?.cancel()
-        // v6.0：时长按这次要滑的距离算——同样一个速度，滑得远就久一点、
-        // 滑得近就短一点，体感速度始终一样，不会一下快一下慢。
+        // cancel 后 animatedBounds 已被 onAnimationCancel 记成当前边界
+        val currentStart = animatedBounds[editor]?.let { Rect(it) } ?: start
+        if (currentStart == target) return
+
+        val now = SystemClock.uptimeMillis()
+        val sinceLast = now - (lastMoveTime[editor] ?: 0L)
+        lastMoveTime[editor] = now
         val distance = kotlin.math.hypot(
-            (target.centerX() - start.centerX()).toFloat(),
-            (target.centerY() - start.centerY()).toFloat()
+            (target.centerX() - currentStart.centerX()).toFloat(),
+            (target.centerY() - currentStart.centerY()).toFloat()
         )
+        val duration = config.durationFor(distance, sinceLast)
+        if (duration == 0L) {
+            // < 8px：直接落位，不做动画
+            drawable.bounds = Rect(target)
+            animatedBounds[editor] = Rect(target)
+            lastBounds[editor] = Rect(target)
+            animTargets.remove(editor)
+            textView.invalidate()
+            return
+        }
+
+        suppressBlink(editor)
         val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            this.duration = config.durationFor(distance)
+            this.duration = duration
             interpolator = config.interpolator()
             addUpdateListener {
                 val f = it.animatedValue as Float
-                drawable.bounds = Rect(
-                    lerp(start.left, target.left, f),
-                    lerp(start.top, target.top, f),
-                    lerp(start.right, target.right, f),
-                    lerp(start.bottom, target.bottom, f)
+                val bounds = Rect(
+                    lerp(currentStart.left, target.left, f),
+                    lerp(currentStart.top, target.top, f),
+                    lerp(currentStart.left + widthPx, target.left + widthPx, f),
+                    lerp(currentStart.bottom, target.bottom, f)
                 )
+                drawable.bounds = bounds
+                animatedBounds[editor] = Rect(bounds)
+                // 每帧刷新 mShowCursor，光标在滑动全程保持亮着
+                try {
+                    XposedHelpers.setLongField(editor, "mShowCursor", SystemClock.uptimeMillis())
+                } catch (_: Throwable) {
+                }
                 textView.invalidate()
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
+                    // 精确落在目标边界（带用户设的宽度）
+                    drawable.bounds = Rect(target)
+                    animatedBounds[editor] = Rect(target)
                     lastBounds[editor] = Rect(target)
+                    animTargets.remove(editor)
+                    resumeBlink(editor)
+                    textView.invalidate()
                 }
 
                 override fun onAnimationCancel(animation: Animator) {
+                    animatedBounds[editor] = Rect(drawable.bounds)
                     lastBounds[editor] = Rect(drawable.bounds)
+                    animTargets.remove(editor)
+                    resumeBlink(editor)
                 }
             })
         }
         animators[editor] = animator
+        animTargets[editor] = Rect(target)
         animator.start()
+    }
+
+    /** 把边界的宽度按用户设的宽度写：right = left + 宽度。 */
+    private fun withWidth(rect: Rect, widthPx: Int): Rect =
+        Rect(rect.left, rect.top, rect.left + widthPx, rect.bottom)
+
+    /**
+     * 动画期间压住闪烁：mRenderCursorRegardlessTiming = true 让
+     * shouldRenderCursor() 直接返回 true（不看时间），光标全程亮着；
+     * 动画结束还原标志并调 makeBlink() 恢复正常闪烁。
+     * 字段/方法名在 ColorOS 上可能不同，全部 try/catch，失败就当没压住
+     * （动画本身照常跑，只是可能还会闪一下）。
+     */
+    private fun suppressBlink(editor: Any) {
+        if (blinkSuppressed[editor] == true) return
+        try {
+            XposedHelpers.setBooleanField(editor, "mRenderCursorRegardlessTiming", true)
+            blinkSuppressed[editor] = true
+        } catch (_: Throwable) {
+            logOnce("blinkflag", "mRenderCursorRegardlessTiming 字段不存在（ColorOS），闪烁压不住")
+        }
+        try {
+            XposedHelpers.setLongField(editor, "mShowCursor", SystemClock.uptimeMillis())
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun resumeBlink(editor: Any) {
+        if (blinkSuppressed[editor] != true) return
+        blinkSuppressed[editor] = false
+        try {
+            XposedHelpers.setBooleanField(editor, "mRenderCursorRegardlessTiming", false)
+        } catch (_: Throwable) {
+        }
+        try {
+            XposedHelpers.callMethod(editor, "makeBlink")
+        } catch (_: Throwable) {
+        }
     }
 
     /**
