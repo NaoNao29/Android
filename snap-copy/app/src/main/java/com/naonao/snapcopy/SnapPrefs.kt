@@ -48,6 +48,8 @@ object SnapPrefs {
     const val KEY_PANEL_H = "panel_h"
     const val KEY_PANEL_X = "panel_x"
     const val KEY_PANEL_Y = "panel_y"
+    /** v8.0：剪贴板面板整体缩放倍数（四角拖动改的是这个，不是独立宽高）。 */
+    const val KEY_PANEL_SCALE = "panel_scale"
 
     const val CURSOR_JSON_NAME = "cursor.json"
     const val CURSOR_JSON_TMP = "/data/local/tmp/snapcopy_cursor.json"
@@ -199,6 +201,18 @@ object SnapPrefs {
             .apply()
     }
 
+    /**
+     * v8.0：剪贴板面板整体缩放（0.7–1.5）。KEY_PANEL_W/H 存的是缩放前的
+     * 基准尺寸（1.0 倍时的窗口内容尺寸），窗口实际尺寸 = 基准 × scale，
+     * 面板内容按同一倍数整体缩放（文字/卡片/tab 一起变，不重排）。
+     */
+    fun panelScale(context: Context): Float =
+        prefs(context).getFloat(KEY_PANEL_SCALE, 1f).coerceIn(0.7f, 1.5f)
+
+    fun setPanelScale(context: Context, scale: Float) {
+        prefs(context).edit().putFloat(KEY_PANEL_SCALE, scale.coerceIn(0.7f, 1.5f)).apply()
+    }
+
     fun resetPanelRect(context: Context) {
         prefs(context).edit()
             .remove(KEY_PANEL_X).remove(KEY_PANEL_Y)
@@ -231,11 +245,12 @@ object SnapPrefs {
     }
 
     /**
-     * v7.0 光标参数（和 iOS 微信插件一样：时长 + 宽度两个滑杆）：
-     * 时长 = 滑动一次的基础时长（大距离移动时用它）；打字时光标要跟手，
-     * 小距离直接落位、中距离且连续打字时缩到 40ms（见 CursorHook.durationFor）。
+     * v8.0 光标参数（和 iOS 微信插件一样：时长 + 宽度两个滑杆）：
+     * 时长 = 一次跳跃滑动的总时长（帧循环按 总距离 ÷ 时长 的恒定速度滑）；
+     * 打字时光标直接落位、不做动画（见 CursorHook 的打字/跳跃分类）。
      * 宽度 = 光标粗细，hook 里直接改系统光标 Drawable 的 bounds 宽度。
-     * v6 的速度/最短/最长改成内部默认值，不再摆在光标页上。
+     * v6 的速度/最短/最长是内部默认值，不再摆在光标页上；
+     * v7 的插值选择已退役（恒定速度取代它），这里只留着写进 JSON 兼容旧版。
      */
     enum class CursorInterpolator(val key: String, val label: String) {
         DECELERATE("decelerate", "减速（先快后慢）"),
