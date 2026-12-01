@@ -69,6 +69,21 @@ import kotlin.math.hypot
  * (f) 测试模式、诊断、marker 文件不变（见 v4/v6）：测试模式开着时不跳过
  *     SnapCopy 自己；marker 只写 /data/local/tmp/snapcopy_hook_<包名>.txt。
  *     密码框跳过，选区不为空（正在选文字）时跳过。
+ *
+ * v9.0（用户：打错字母按退格时光标猛地一跳、像卡一下）：
+ * 旧分类要求“小距离 + 300ms 内 + 在末尾/文本刚变”才算打字直接落位；
+ * 打错后停顿一下再删（sinceLast > 300ms），或删的位置跨了行
+ * （dist > 40px），就被当成“跳跃”按 120ms 从 current 滑过去——
+ * current 要是上一次滑动还没跑完的半路位置，光标先被拉回旧位置
+ * 再快滑，看着就是一跳。本版：
+ * (a) 删除（文本变短）单独判，不管距离和间隔，一律直接落位、不滑；
+ * (b) 每次新目标进来，先拿系统光标 Drawable 当前真正的边界
+ *     （onSelectionChanged 入口里系统还没动 bounds，那才是光标
+ *     现在实际画着的位置）和记的 current 对——不一样就以系统边界
+ *     为准重定基点，滑动永不从陈旧位置起滑；
+ * (c) 正在滑的时候来了删除/打字目标，立刻取消滑动、直接落位。
+ * 滑杆不变（时长 40–300ms 默认 120，宽度 1–4dp 默认 2），
+ * 仍是真实系统光标，不画。
  */
 class CursorHook : IXposedHookLoadPackage {
 
@@ -379,15 +394,48 @@ class CursorHook : IXposedHookLoadPackage {
             drawable.bounds = Rect(target)
             return
         }
-        // 同一目标重复触发（updateCursorPosition 和 onSelectionChanged
-        // 都调了同一次移动）：直接跳过，不重复开滑动。
-        if (state.target == target) return
+
+        // v9.0(b)：先拿系统光标当前真正的边界。updateCursorPosition 入口
+        // 里系统已经把 bounds 设成 target（和 target 一样，不用动）；
+        // onSelectionChanged 入口里系统还没动 bounds，bounds 还是光标
+        // 现在实际画着的位置——如果它和我们记的 current 不一样，说明
+        // 系统在我们循环之外挪过光标（输入法重排、布局变化等），
+        // 滑动必须从这个真实位置起滑，不能从陈旧的 current 起滑。
+        // 注意不能无条件 current = bounds：updateCursorPosition 入口
+        // 里 bounds 就是 target，无条件同步等于直接落位，跳跃就没了。
+        val sysBounds = Rect(drawable.bounds)
+        if (sysBounds != target) {
+            state.current = sysBounds
+        }
 
         val sinceLast = now - state.lastMoveTime
         state.lastMoveTime = now
         val textLen = textView.text?.length ?: -1
+        // v9.0(a)：删除（文本变短）单独判——打错字母按退格时，v8 的分类
+        // 要求“小距离 + 300ms 内 + 在末尾/文本刚变”才算打字；打错后
+        // 停顿一下再删（sinceLast > 300ms），或删的位置跨了行
+        // （dist > 40px），就被当成“跳跃”，按 120ms 从陈旧的 current
+        // 滑过去——光标先被拉回旧位置再快滑，看着就是猛地一跳、卡一下。
+        // 删除和打字一样：直接落位，不滑；正在滑的也立刻取消。
+        // 放在“同一目标跳过”之前：删完光标回到之前到过的位置时，
+        // target 可能和 state.target 一样，但状态必须同步，不能直接跳过。
+        val deleted = state.lastTextLen != -1 && textLen < state.lastTextLen
         val textChanged = state.lastTextLen != -1 && textLen != state.lastTextLen
         state.lastTextLen = textLen
+        if (deleted) {
+            state.active = false
+            state.current = Rect(target)
+            state.target = Rect(target)
+            drawable.bounds = Rect(target)
+            resumeBlink(editor)
+            textView.invalidate()
+            return
+        }
+
+        // 同一目标重复触发（updateCursorPosition 和 onSelectionChanged
+        // 都调了同一次移动）：直接跳过，不重复开滑动。
+        if (state.target == target) return
+
         val dist = hypot(
             (target.centerX() - state.current.centerX()).toFloat(),
             (target.centerY() - state.current.centerY()).toFloat()
@@ -399,10 +447,11 @@ class CursorHook : IXposedHookLoadPackage {
         }
 
         // 打字还是跳跃：打字 = 小距离（< 40px）+ 连续（300ms 内又动了）
-        // + 光标在文本末尾或文本刚变过（插入/删除）。打字直接落位，
-        // 不做动画；跳跃才滑。方向键不改文本，所以在文本中间按方向键
-        // 会滑；但在文本末尾按方向键（小距离、连续）会按打字处理——
-        // 15px 的移动滑 120ms 和直接落位肉眼看不出区别，重要的是打字不卡。
+        // + 光标在文本末尾或文本刚变过（插入；删除在上面已单独处理，
+        // 直接落位）。打字直接落位，不做动画；跳跃才滑。方向键不改文本，
+        // 所以在文本中间按方向键会滑；但在文本末尾按方向键（小距离、连续）
+        // 会按打字处理——15px 的移动滑 120ms 和直接落位肉眼看不出区别，
+        // 重要的是打字不卡。
         val atEnd = try {
             textView.selectionStart == (textView.text?.length ?: -1)
         } catch (_: Exception) {
