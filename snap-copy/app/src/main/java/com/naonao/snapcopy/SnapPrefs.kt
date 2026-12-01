@@ -25,8 +25,12 @@ object SnapPrefs {
 
     const val KEY_MASTER = "master_enabled"
     const val KEY_CURSOR_ENABLED = "cursor_enabled"
-    // v6.0：光标改成按速度算时长，固定时长滑杆已删（见下面的速度参数）。
-    // 速度 = 每 100px 要多少毫秒；时长 = 距离/100 × 速度，再夹在最短/最长之间。
+    // v7.0：光标页改成和 iOS 微信插件一样的两个滑杆——时长 + 宽度。
+    // 时长 = 滑动一次的基础时长（40–300ms，默认 120）；宽度 = 光标粗细
+    // （1–4dp，默认 2dp，hook 里改系统光标 Drawable 的 bounds 宽度）。
+    // v6 的速度/最短/最长不再摆在光标页上，改成内部默认值（60/40/250）。
+    const val KEY_CURSOR_DURATION_MS = "cursor_duration_ms"
+    const val KEY_CURSOR_WIDTH_DP = "cursor_width_dp"
     const val KEY_CURSOR_SPEED_MS_PER_100PX = "cursor_speed_ms_per_100px"
     const val KEY_CURSOR_MIN_MS = "cursor_min_ms"
     const val KEY_CURSOR_MAX_MS = "cursor_max_ms"
@@ -227,11 +231,11 @@ object SnapPrefs {
     }
 
     /**
-     * v6.0 光标参数（取代之前固定时长的滑杆）：
-     * 固定时长的问题是——短距离也得滑满 120ms（显得慢吞吞）、
-     * 长距离 120ms 就滑完（显得一跳一跳），所以用户觉得一下快一下慢。
-     * 改成按速度算：时长 = 距离 ÷ 100 × 速度，再夹在最短/最长之间，
-     * 这样不管多远，光标滑的速度都是一样的。
+     * v7.0 光标参数（和 iOS 微信插件一样：时长 + 宽度两个滑杆）：
+     * 时长 = 滑动一次的基础时长（大距离移动时用它）；打字时光标要跟手，
+     * 小距离直接落位、中距离且连续打字时缩到 40ms（见 CursorHook.durationFor）。
+     * 宽度 = 光标粗细，hook 里直接改系统光标 Drawable 的 bounds 宽度。
+     * v6 的速度/最短/最长改成内部默认值，不再摆在光标页上。
      */
     enum class CursorInterpolator(val key: String, val label: String) {
         DECELERATE("decelerate", "减速（先快后慢）"),
@@ -239,7 +243,27 @@ object SnapPrefs {
         ACCELERATE_DECELERATE("accelerate_decelerate", "先慢后快再慢")
     }
 
-    /** 速度：每 100px 多少毫秒，20–200，默认 60。 */
+    /** 时长：滑动一次的基础时长，40–300ms，默认 120。 */
+    fun cursorDurationMs(context: Context): Int =
+        cursorPrefs(context).getInt(KEY_CURSOR_DURATION_MS, 120).coerceIn(40, 300)
+
+    fun setCursorDurationMs(context: Context, value: Int) {
+        cursorPrefs(context).edit().putInt(KEY_CURSOR_DURATION_MS, value.coerceIn(40, 300)).apply()
+        makeCursorPrefsWorldReadable(context)
+        writeCursorJson(context)
+    }
+
+    /** 宽度：光标粗细，1–4dp，默认 2。 */
+    fun cursorWidthDp(context: Context): Int =
+        cursorPrefs(context).getInt(KEY_CURSOR_WIDTH_DP, 2).coerceIn(1, 4)
+
+    fun setCursorWidthDp(context: Context, value: Int) {
+        cursorPrefs(context).edit().putInt(KEY_CURSOR_WIDTH_DP, value.coerceIn(1, 4)).apply()
+        makeCursorPrefsWorldReadable(context)
+        writeCursorJson(context)
+    }
+
+    /** 速度：每 100px 多少毫秒，内部默认值 60（v7.0 不再摆在光标页上）。 */
     fun cursorSpeedMsPer100px(context: Context): Int =
         cursorPrefs(context).getInt(KEY_CURSOR_SPEED_MS_PER_100PX, 60).coerceIn(20, 200)
 
@@ -249,9 +273,9 @@ object SnapPrefs {
         writeCursorJson(context)
     }
 
-    /** 最短时长：40–200ms，默认 60。 */
+    /** 最短时长：内部默认值 40（v7.0 不再摆在光标页上）。 */
     fun cursorMinMs(context: Context): Int =
-        cursorPrefs(context).getInt(KEY_CURSOR_MIN_MS, 60).coerceIn(40, 200)
+        cursorPrefs(context).getInt(KEY_CURSOR_MIN_MS, 40).coerceIn(40, 200)
 
     fun setCursorMinMs(context: Context, value: Int) {
         cursorPrefs(context).edit().putInt(KEY_CURSOR_MIN_MS, value.coerceIn(40, 200)).apply()
@@ -259,7 +283,7 @@ object SnapPrefs {
         writeCursorJson(context)
     }
 
-    /** 最长时长：100–500ms，默认 250。 */
+    /** 最长时长：内部默认值 250（v7.0 不再摆在光标页上）。 */
     fun cursorMaxMs(context: Context): Int =
         cursorPrefs(context).getInt(KEY_CURSOR_MAX_MS, 250).coerceIn(100, 500)
 
@@ -293,6 +317,8 @@ object SnapPrefs {
     fun cursorJsonText(context: Context): String {
         val obj = JSONObject()
         obj.put("enabled", isCursorEnabled(context))
+        obj.put("durationMs", cursorDurationMs(context))
+        obj.put("widthDp", cursorWidthDp(context))
         obj.put("speedMsPer100px", cursorSpeedMsPer100px(context))
         obj.put("minMs", cursorMinMs(context))
         obj.put("maxMs", cursorMaxMs(context))
