@@ -387,14 +387,23 @@ class SnapAccessibilityService : AccessibilityService() {
         // 外缘柔和地晕进黑底。之前 v6 的实心球错在把颜色填满了整个球面，
         // 四条高饱和色带生硬地并排、品红带太艳、大白高光盖住半个球，
         // 看着像糖果不像光晕。BlurMaskFilter 需要软件层。
+        // v10.0：窗口 64dp、球按 48dp 居中画——v9 的方形就是外发光
+        // 被 48dp 方形 view 边界硬裁出来的：发光描边外缘在 1.06r，
+        // 已超出 view 半宽（r + 3px），6dp 的 BlurMaskFilter 模糊
+        // 也跟着被裁，四条边各留一段直切口，淡方形就是它。
+        // 64dp 窗口里发光外缘 24.4dp + 6dp 模糊 = 30.4dp < 32dp
+        // 半宽，模糊在 view 内淡完，没有任何方形切口。
+        // 背景显式置空：这个 view 除了圆环和光晕，什么都不许画。
         init {
             setLayerType(LAYER_TYPE_SOFTWARE, null)
+            background = null
         }
 
         override fun onDraw(canvas: Canvas) {
             val cx = width / 2f
             val cy = height / 2f
-            val r = min(width, height) / 2f - 3f
+            // 球按 48dp 画（窗口 64dp，留 8dp 一圈给发光的模糊淡出）。
+            val r = ballSizePx() / 2f - 3f
             // 环带：圆心在 0.80r、宽 0.40r（= 直径的 20%），内缘 0.60r、
             // 外缘 1.00r。SweepGradient 顺时针从 3 点钟（0°）起算，
             // 颜色按抽帧顺序：右蓝 → 下粉紫 → 左橙金 → 上淡紫蓝 → 回蓝。
@@ -460,7 +469,12 @@ class SnapAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** 球本身的视觉直径 48dp（窗口 64dp，见 ballViewSizePx）。 */
     private fun ballSizePx(): Int = dp(48)
+
+    /** 球窗口的边长 64dp：比球大一圈，留给外发光的模糊淡出，
+     * 否则发光被方形窗口边界硬裁，背后露一块淡方形（v10.0 图一）。 */
+    private fun ballViewSizePx(): Int = dp(64)
 
     private fun screenWidthPx(): Int = resources.displayMetrics.widthPixels
     private fun screenHeightPx(): Int = resources.displayMetrics.heightPixels
@@ -488,7 +502,7 @@ class SnapAccessibilityService : AccessibilityService() {
 
     /** 按 prefs 里的中心比例算出球左上角坐标（保证整颗球在屏内）。 */
     private fun ballHomeXY(): Pair<Int, Int> {
-        val size = ballSizePx()
+        val size = ballViewSizePx()
         val cx = SnapPrefs.ballXFrac(this) * screenWidthPx()
         val cy = SnapPrefs.ballYFrac(this) * screenHeightPx()
         val x = (cx - size / 2f).toInt().coerceIn(0, max(0, screenWidthPx() - size))
@@ -498,7 +512,7 @@ class SnapAccessibilityService : AccessibilityService() {
 
     private fun addBall() {
         if (ballView != null) return
-        val size = ballSizePx()
+        val size = ballViewSizePx()
         val view = BallView(this)
         val (homeX, homeY) = ballHomeXY()
         val params = overlayParams(size, size, Gravity.TOP or Gravity.START).apply {
@@ -567,7 +581,7 @@ class SnapAccessibilityService : AccessibilityService() {
         }
         ballHideAnimator?.cancel()
         ballWakeAnimator?.cancel()
-        val size = ballSizePx()
+        val size = ballViewSizePx()
         val centerX = params.x + size / 2f
         val targetX = if (centerX < screenWidthPx() / 2f) 0 else screenWidthPx() - size
         val startX = params.x
@@ -808,9 +822,9 @@ class SnapAccessibilityService : AccessibilityService() {
                                 view.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
                             }
                             params.x = (downParamsX + dx).toInt()
-                                .coerceIn(-ballSizePx() / 2, screenWidthPx() - ballSizePx() / 2)
+                                .coerceIn(-ballViewSizePx() / 2, screenWidthPx() - ballViewSizePx() / 2)
                             params.y = (downParamsY + dy).toInt()
-                                .coerceIn(0, screenHeightPx() - ballSizePx())
+                                .coerceIn(0, screenHeightPx() - ballViewSizePx())
                             try {
                                 windowManager.updateViewLayout(view, params)
                             } catch (_: Exception) {
@@ -830,9 +844,9 @@ class SnapAccessibilityService : AccessibilityService() {
                     if (dragConfirmed) {
                         // 已确认拖动：窗口 1:1 跟手
                         params.x = (downParamsX + (event.rawX - downRawX)).toInt()
-                            .coerceIn(-ballSizePx() / 2, screenWidthPx() - ballSizePx() / 2)
+                            .coerceIn(-ballViewSizePx() / 2, screenWidthPx() - ballViewSizePx() / 2)
                         params.y = (downParamsY + (event.rawY - downRawY)).toInt()
-                            .coerceIn(0, screenHeightPx() - ballSizePx())
+                            .coerceIn(0, screenHeightPx() - ballViewSizePx())
                         try {
                             windowManager.updateViewLayout(view, params)
                         } catch (_: Exception) {
@@ -925,9 +939,9 @@ class SnapAccessibilityService : AccessibilityService() {
                             // 拖动收尾：没确认过拖动的话，松手时把窗口移到手指位置
                             if (!dragConfirmed) {
                                 params.x = (downParamsX + (event.rawX - downRawX)).toInt()
-                                    .coerceIn(-ballSizePx() / 2, screenWidthPx() - ballSizePx() / 2)
+                                    .coerceIn(-ballViewSizePx() / 2, screenWidthPx() - ballViewSizePx() / 2)
                                 params.y = (downParamsY + (event.rawY - downRawY)).toInt()
-                                    .coerceIn(0, screenHeightPx() - ballSizePx())
+                                    .coerceIn(0, screenHeightPx() - ballViewSizePx())
                                 try {
                                     windowManager.updateViewLayout(view, params)
                                 } catch (_: Exception) {
@@ -944,8 +958,8 @@ class SnapAccessibilityService : AccessibilityService() {
                     // 滑动不存（窗口根本没动过）；点按/长按不动也不存。
                     // v8.0：绑了「无操作」的方向当拖动处理，位置要存下来。
                     if (moved && (dragConfirmed || !isSwipe || swipeIsNoOp)) {
-                        val centerX = (params.x + ballSizePx() / 2f).coerceIn(0f, screenWidthPx().toFloat())
-                        val centerY = (params.y + ballSizePx() / 2f).coerceIn(0f, screenHeightPx().toFloat())
+                        val centerX = (params.x + ballViewSizePx() / 2f).coerceIn(0f, screenWidthPx().toFloat())
+                        val centerY = (params.y + ballViewSizePx() / 2f).coerceIn(0f, screenHeightPx().toFloat())
                         SnapPrefs.setBallFrac(
                             this@SnapAccessibilityService,
                             centerX / screenWidthPx(),
@@ -1243,7 +1257,17 @@ class SnapAccessibilityService : AccessibilityService() {
      * v8：minHeight=0、高 32dp、11sp、横向 6dp 内边距、8dp 圆角，
      * 两排紧凑布局全部一次可见，不用横滑。
      * v9：再压一档——高 28dp、横向 5dp 内边距，工具栏整体更矮。 */
-    private fun toolBarButton(label: String, onClick: () -> Unit): Button {
+    /** 编辑器工具按钮。v10.0：固定宽（默认 52dp），不再 WRAP_CONTENT——
+     * Button 默认最小宽 64dp 没清过，v9 的 ✕ 就是这么被顶出屏的（图三）；
+     * 这里 minWidth/minimumWidth 一起清 0，宽度写死，7 个按钮也超不出。
+     * widthDp/heightDp 可调：粗细 44dp、马赛克 64dp（“高斯模糊”4 个字）、
+     * 完成 72×32dp。 */
+    private fun toolBarButton(
+        label: String,
+        widthDp: Int = 52,
+        heightDp: Int = 28,
+        onClick: () -> Unit
+    ): Button {
         return Button(this).apply {
             text = label
             textSize = 11f
@@ -1251,6 +1275,8 @@ class SnapAccessibilityService : AccessibilityService() {
             setTextColor(Color.WHITE)
             minHeight = 0
             minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
             val bg = android.graphics.drawable.GradientDrawable().apply {
                 setColor(0xFF3A3A3C.toInt())
                 cornerRadius = dp(8).toFloat()
@@ -1258,19 +1284,22 @@ class SnapAccessibilityService : AccessibilityService() {
             background = bg
             setPadding(dp(5), 0, dp(5), 0)
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)
+                dp(widthDp), dp(heightDp)
             ).apply { marginEnd = dp(4) }
             setOnClickListener { onClick() }
         }
     }
 
     /** v4.0 小圆角药丸按钮（裁剪底栏用）。
-     * v9.0：再缩短——26dp 高、11sp、横向 4dp 内边距、1dp 间距、12dp 圆角，
-     * 整条工具栏比 v8 的 ~40dp 更短。
-     * v8.0：图二的底栏是满宽灰长条——旧版按钮用权重 LayoutParams(0, 32dp, 1f)
-     * 五等分撑满整条，条本身又是 MATCH_PARENT 宽的灰色块。改成：按钮按内容宽
-     * （WRAP_CONTENT，28dp 高、11sp、横向 6dp 内边距、2dp 间距、14dp 圆角），
-     * 条本身也按内容宽（见 barLp），一个紧凑圆角矩形，不再满宽。 */
+     * v10.0：图二证明 v9 的条还是太宽、取消被顶出屏——根因是 Button
+     * 默认最小宽（AOSP 64dp，ColorOS 上看着更大）：pillButton 只清了
+     * 最小高（minHeight/minimumHeight = 0），最小宽一直没清，每颗
+     * 药丸再短的文字也至少 64dp 宽，5 颗 + 边距 + 条内边距就超屏宽，
+     * WRAP_CONTENT 的条被撑出屏，取消挤到屏外。
+     * 改成固定宽 60dp（minWidth/minimumWidth 也清 0，宽度写死、不再
+     * 被默认最小宽顶大）：5×60 + 5×2 边距 + 12 条内边距 = 322dp，
+     * 360dp 屏上全摆下，取消在复制右边看得见。11sp 两个字约 24dp，
+     * 60dp 里绰绰有余。 */
     private fun pillButton(label: String, onClick: () -> Unit): Button {
         return Button(this).apply {
             text = label
@@ -1279,6 +1308,8 @@ class SnapAccessibilityService : AccessibilityService() {
             setTextColor(Color.WHITE)
             minHeight = 0
             minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
             val bg = android.graphics.drawable.GradientDrawable().apply {
                 setColor(0xFF3A3A3C.toInt())
                 cornerRadius = dp(12).toFloat()
@@ -1286,7 +1317,7 @@ class SnapAccessibilityService : AccessibilityService() {
             background = bg
             setPadding(dp(4), 0, dp(4), 0)
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)
+                dp(60), dp(26)
             ).apply {
                 marginStart = dp(1)
                 marginEnd = dp(1)
@@ -1320,25 +1351,39 @@ class SnapAccessibilityService : AccessibilityService() {
                     return@post
                 }
                 thumbnailClosing = false
-                // v9.0（改回窄版）：容器 WRAP_CONTENT，宽度由图片 120dp
-                // 决定（约 132dp）；一排只剩 3 格（钉住 / 保存 / 复制），
-                // 格宽 40dp，3 格共 120dp，和图片同宽，根上就摆得下，
-                // 不需要 v8 那种显式 320dp 容器。
+                // v10.0（图一重做）：v9 的小窗看着像一台小手机——120×180dp 的
+                // 高白图 + 厚黑框 + 底部一块分离的黑板 + ✕ 压在图角上。
+                // 新版是一张圆角玻璃卡：图按宽高比算高、上限 150dp（不再是
+                // 180dp 的高瘦手机形），四角 12dp 圆角 + 深色底（白图也不
+                // 像个白洞），卡本身是单块半透明深色玻璃（18dp 圆角、8dp
+                // 内边距），按钮直接贴在图下面、同一张卡里；✕ 缩到 24dp、
+                // 离卡边 4dp、完全落在卡内，不再骑在图角上。
                 val cellW = dp(40)
                 val iconSize = dp(28)
                 val container = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     val bg = android.graphics.drawable.GradientDrawable().apply {
                         setColor(0xE61E1E1E.toInt())
-                        cornerRadius = dp(20).toFloat()
+                        cornerRadius = dp(18).toFloat()
                     }
                     background = bg
-                    setPadding(dp(6), dp(6), dp(6), dp(6))
+                    setPadding(dp(8), dp(8), dp(8), dp(8))
                 }
+                // 图高按位图宽高比算：120dp 宽的手机截屏原高约 267dp，
+                // 压到 150dp 上限（下限 90dp，横图不至于只剩一条缝），
+                // CENTER_CROP 取中间一段；圆角 + 深色底，clipToOutline
+                // 把图裁进圆角里（背景圆角 drawable 提供 outline）。
+                val imgH = (dp(120) * bitmap.height / bitmap.width)
+                    .coerceIn(dp(90), dp(150))
                 val image = ImageView(this).apply {
                     setImageBitmap(bitmap)
                     scaleType = ImageView.ScaleType.CENTER_CROP
-                    layoutParams = LinearLayout.LayoutParams(dp(120), dp(180)).apply {
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        setColor(0xFF2C2C2E.toInt())
+                        cornerRadius = dp(12).toFloat()
+                    }
+                    clipToOutline = true
+                    layoutParams = LinearLayout.LayoutParams(dp(120), imgH).apply {
                         gravity = Gravity.CENTER_HORIZONTAL
                     }
                 }
@@ -1387,9 +1432,9 @@ class SnapAccessibilityService : AccessibilityService() {
                 container.addView(image)
                 container.addView(bar)
 
-                // v6.0：小图外面再包一层 FrameLayout，右上角放一个 28dp 的 ✕，
-                // 点一下马上关（不用再到底下一排找“关闭”）。✕ 压在图片右上角，
-                // 不占一排按钮的位置。窗口的根换成这一层，拖动和点外面关都走它。
+                // 小图外面再包一层 FrameLayout，右上角放 ✕（见下面，
+                // v10.0 是 24dp、4dp 边距），点一下马上关。窗口的根换成
+                // 这一层，拖动和点外面关都走它。
                 val thumbRoot = FrameLayout(this).apply {
                     addView(
                         container,
@@ -1399,18 +1444,23 @@ class SnapAccessibilityService : AccessibilityService() {
                         )
                     )
                 }
+                // v10.0：✕ 24dp、离卡的上边和右边各 4dp，完全落在卡内——
+                // 不再是 v6 那个 28dp、0 边距、骑在图角和卡边上的大黑圆。
+                // 图的右上角是 12dp 圆角，✕ 压在圆角上看着是故意的浮动钮。
                 val thumbClose = TextView(this).apply {
                     text = "✕"
-                    textSize = 14f
+                    textSize = 12f
                     setTextColor(Color.WHITE)
                     gravity = Gravity.CENTER
                     val bg = android.graphics.drawable.GradientDrawable().apply {
-                        setColor(0xCC1E1E1E.toInt())
+                        setColor(0xCC000000.toInt())
                         shape = android.graphics.drawable.GradientDrawable.OVAL
                     }
                     background = bg
-                    layoutParams = FrameLayout.LayoutParams(dp(28), dp(28)).apply {
+                    layoutParams = FrameLayout.LayoutParams(dp(24), dp(24)).apply {
                         gravity = Gravity.TOP or Gravity.END
+                        topMargin = dp(4)
+                        marginEnd = dp(4)
                     }
                     setOnClickListener { closeThumbnailAnimated() }
                 }
@@ -2518,6 +2568,10 @@ class SnapAccessibilityService : AccessibilityService() {
                         }.start()
                     }
                 }
+                // v10.0：区域选完点复制，只弹“已复制”（copyImageToClipboard
+                // 自己会弹），不再出悬浮小窗——之前这里调 showFloatingThumbnail，
+                // 用户说多此一举，已删（两处：真屏模式和截图模式）。全屏截屏
+                // 的小窗不动（doScreenshotAndCopy / doScreenshotOnly 照旧）。
                 barButton("复制") {
                     val r = cropView.viewRect()
                     if (r == null || r.width() < 10 || r.height() < 10) {
@@ -2551,7 +2605,6 @@ class SnapAccessibilityService : AccessibilityService() {
                                     cropped.recycle()
                                     if (out != null) {
                                         ScreenshotHelper.copyImageToClipboard(this, out)
-                                        showFloatingThumbnail(out)
                                     }
                                 }
                                 shot.delete()
@@ -2576,7 +2629,6 @@ class SnapAccessibilityService : AccessibilityService() {
                                     cropped.recycle()
                                     if (out != null) {
                                         ScreenshotHelper.copyImageToClipboard(this, out)
-                                        showFloatingThumbnail(out)
                                     }
                                 }
                                 closeCropOverlay()
@@ -2811,11 +2863,20 @@ class SnapAccessibilityService : AccessibilityService() {
         val root = FrameLayout(this).apply {
             setBackgroundColor(0xFF000000.toInt())
         }
+        // v10.0：工具栏挪到画布下面（底部，拇指够得着），上面只剩圆角
+        // 顶边——v9 的顶栏又丑又够不着，✕ 还被顶出屏（图三）。底部工具栏
+        // 上边两个角 16dp 圆角，像一张底板托着画布。
         val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFF1E1E1E.toInt())
-            // v9.0：内边距 8dp → 上下 4dp、左右 6dp，工具栏再矮一截。
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xFF1E1E1E.toInt())
+                cornerRadii = floatArrayOf(
+                    dp(16).toFloat(), dp(16).toFloat(),
+                    dp(16).toFloat(), dp(16).toFloat(),
+                    0f, 0f, 0f, 0f
+                )
+            }
+            setPadding(dp(6), dp(6), dp(6), dp(6))
         }
         // ---- 第一排：工具 + 撤销 ----
         // v8.0：两排紧凑布局，全部一次可见，不再横滑。旧版两个
@@ -2852,25 +2913,19 @@ class SnapAccessibilityService : AccessibilityService() {
             (layoutParams as LinearLayout.LayoutParams).marginStart = dp(4)
         }
         toolRow.addView(undoBtn)
-        // v9.0：✕ 退出按钮——之前只有第二排末尾一个小“取消”，用户说
-        // 找不到、出不去。现在第一排最右放一个显眼的 ✕（红色底），
-        // 点一下直接丢弃本次编辑、回裁剪流程，和旧“取消”同一个动作
-        // （closeImageEditor + onCancel）。旧的取消按钮随之删掉，
-        // 不留两个退出入口。
-        val exitBtn = toolBarButton("✕") {
-            closeImageEditor()
-            onCancel()
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(4)
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(0xFFC62828.toInt())
-                cornerRadius = dp(8).toFloat()
-            }
+        // v10.0：工具行包一层横向 HorizontalScrollView——用户问能不能
+        // 左右滑动，可以。按钮固定 52dp：6 个工具 + 撤销共 336dp，
+        // 360dp 屏上基本一次摆下，窄屏才需要滑一小下找剩下的。
+        // 退出 ✕ 不再放这行里（v9 的 ✕ 在行尾被顶出屏，就是图三用户
+        // 出不去的原因）；退出改成画布右上角固定的浮动 ✕（见下面），
+        // 不管工具行怎么滑都在。
+        val toolScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(toolRow)
         }
-        toolRow.addView(exitBtn)
-        toolbar.addView(toolRow)
-        // ---- 第二排：颜色 + 粗细 + 完成 ----
-        // v9.0：取消按钮已挪到第一排当 ✕，这里只剩完成。
+        toolbar.addView(toolScroll)
+        // ---- 第二排：颜色 + 粗细（v10.0：完成挪到最底下的固定动作行，
+        // 这里只剩颜色和粗细；粗细按钮 44dp 宽）----
         val optRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2908,7 +2963,7 @@ class SnapAccessibilityService : AccessibilityService() {
         val widths = listOf(4f to "细", 8f to "中", 14f to "粗")
         val widthBtns = mutableListOf<Button>()
         for ((w, label) in widths) {
-            val btn = toolBarButton(label) {
+            val btn = toolBarButton(label, widthDp = 44) {
                 editorView.strokeWidthDp = w
                 widthBtns.forEachIndexed { i, b ->
                     styleToolButton(b, widths[i].first == w)
@@ -2918,19 +2973,6 @@ class SnapAccessibilityService : AccessibilityService() {
             optRow.addView(btn)
         }
         styleToolButton(widthBtns[1], true)
-        val doneBtn = toolBarButton("完成") {
-            val edited = editorView.render()
-            closeImageEditor()
-            onDone(edited)
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(4)
-            val bg = android.graphics.drawable.GradientDrawable().apply {
-                setColor(0xFF0A84FF.toInt())
-                cornerRadius = dp(8).toFloat()
-            }
-            background = bg
-        }
-        optRow.addView(doneBtn)
         toolbar.addView(optRow)
         // ---- 形状子项（矩形/圆形/直线）：只在形状工具时显示 ----
         shapeRow = LinearLayout(this).apply {
@@ -2998,7 +3040,8 @@ class SnapAccessibilityService : AccessibilityService() {
             ImageEditorView.MosaicEffect.GAUSSIAN to "高斯模糊"
         )
         for ((effect, label) in mosaicEffects) {
-            val btn = toolBarButton(label) {
+            // “高斯模糊”4 个字，52dp 塞不下，给 64dp。
+            val btn = toolBarButton(label, widthDp = 64) {
                 editorView.mosaicEffect = effect
                 mosaicBtns.forEachIndexed { i, b ->
                     styleToolButton(b, mosaicEffects[i].first == effect)
@@ -3009,26 +3052,74 @@ class SnapAccessibilityService : AccessibilityService() {
         }
         styleToolButton(mosaicBtns[0], true)
         toolbar.addView(mosaicRow)
+        // ---- 最底下一排：固定动作行（不在横滑里，永远看得见）----
+        // v10.0：完成从第二排挪到这里，右对齐、蓝色、72×32dp，
+        // 点一下渲染并回裁剪流程。
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(2))
+        }
+        val doneBtn = toolBarButton("完成", widthDp = 72, heightDp = 32) {
+            val edited = editorView.render()
+            closeImageEditor()
+            onDone(edited)
+        }.apply {
+            val bg = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xFF0A84FF.toInt())
+                cornerRadius = dp(8).toFloat()
+            }
+            background = bg
+        }
+        actionRow.addView(doneBtn)
+        toolbar.addView(actionRow)
 
         editorView.onRequestText = { x, y -> showTextInputDialog { text ->
             if (text.isNotBlank()) editorView.addText(text, x, y)
         } }
-        // 工具栏在上、画布在下（竖向排布，画布占满剩余高度）：
-        // 画布不能盖在工具栏上面，否则工具栏的按钮点不到。
+        // 画布在上、工具栏在下（竖向排布，画布占满剩余高度）：
+        // 工具栏在底部，拇指够得着；画布不能盖在工具栏上面，
+        // 否则工具栏的按钮点不到。
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
+        content.addView(editorView, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
         content.addView(toolbar, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
-        content.addView(editorView, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
         ))
         root.addView(content, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
+        // v10.0：固定退出 ✕——画布右上角，36dp 深色圆钮，离边 12dp，
+        // 直接加在 root 的 FrameLayout 最上层，不管工具行怎么滑都在。
+        // 点一下丢弃本次编辑、回裁剪流程（和以前“取消”同一个动作）。
+        // v9 把 ✕ 放工具行行尾，结果被顶出屏，用户进编辑器就出不去
+        // （图三）；这次退出再也不进任何可滑的行。
+        val editorExit = TextView(this).apply {
+            text = "✕"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            val bg = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xCC000000.toInt())
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+            }
+            background = bg
+            layoutParams = FrameLayout.LayoutParams(dp(36), dp(36)).apply {
+                gravity = Gravity.TOP or Gravity.END
+                topMargin = dp(12)
+                marginEnd = dp(12)
+            }
+            setOnClickListener {
+                closeImageEditor()
+                onCancel()
+            }
+        }
+        root.addView(editorExit)
         val params = fullScreenOverlayParams()
         try {
             windowManager.addView(root, params)
