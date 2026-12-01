@@ -1,6 +1,16 @@
-# SnapCopy v8.0
+# SnapCopy v9.0
 
 一加 15（ColorOS 16 / Android 16，已 root）用的截屏复制工具 + 全局平滑光标。
+
+## v9.0 改了什么
+
+1. **安装包瘦身（重点，功能不动）**：v8 的包：artifact zip 29.2MB，解开的 APK 71MB。量出来的大头：ML Kit 的 `libmlkit_google_ocr_pipeline.so` 4 个 ABI 共 41.1MB（x86 11.6 + x86_64 11.6 + arm64 11.1 + armeabi-v7a 6.8）；dex 共 30.2MB（classes.dex 17.8MB + classes6.dex 11.8MB，Compose + Material3 + ML Kit 的代码占大头，我们自己的代码不到 1MB）；ML Kit 模型文件约 2.5MB；resources.arsc 0.8MB。修法：① 只留 arm64-v8a（`ndk { abiFilters "arm64-v8a" }`，不做分包，仍是单个 APK）——省 30MB；② debug 开 R8（`minifyEnabled` + `shrinkResources`，proguard-rules.pro 全 keep 我们自己的类和 Xposed API，只缩库代码和无用资源）——dex 预计省一半以上；③ `resConfigs "en", "zh"` 只留中英文资源；④ 删掉没用的拉丁 OCR 包 `text-recognition:16.0.1`（代码只用 `ChineseTextRecognizerOptions`，`LatinTextRecognizerOptions` 全工程没出现、dex 里也没有它的类；chinese 包自己带 `text-recognition-bundled-common`，`TextRecognition` API 类在那里面，不依赖拉丁包；中文识别器本来就认拉丁字母）——省 Latn 模型文件约 0.4MB。预计 APK 从 71MB 降到约 25–30MB，artifact zip 从 29MB 降到约 10–13MB（估计值，以 Actions 产物实测为准）。
+2. **画框工具栏**：① 复制按钮——查了代码，直接画框和截图裁剪是同一条 bar，复制格本来两种模式都有，没缺过；之前难找是因为它在最右又被取消挤着，这次取消挪到最右之后，复制在取消左边，更显眼。② 整条再缩短：按钮 26dp 高、11sp、横向 4dp 内边距、1dp 间距、12dp 圆角，条内边距 6dp/4dp，整条约 34dp 高（v8 约 40dp）。③ 取消从最左挪到最右，最终顺序：编辑 / OCR / 钉住 / 复制 / 取消（右手顺手）。④ 执行完自动关：复制和钉住本来就关，OCR 这次也改成面板打开后裁剪 overlay 自己关（识别失败时不关，留着重调框）；编辑不关（编完还要回裁剪流程）。
+3. **悬浮小窗改回窄版**：v8 的 320dp 宽窗撤掉，容器改回 WRAP_CONTENT（宽度由图片 120dp 决定，约 132dp）。一排只剩 3 格：**钉住 / 保存 / 复制**——分享格换成复制格，再和保存格换位置，复制在最右。裁剪格没了（点图片就是裁剪）、识别格没了（OCR 走裁剪底栏）、关闭格没了（右上角 ✕ 就是关闭）。
+4. **剪贴板“清空全部”文字不清**：根因有两个。① `refresh()` 每次都会把系统剪贴板里正有的文字当一条 id="sysclip" 的临时卡片加到最前面（v5 的设计：不写历史，点一下就能重拷）。只清历史不清系统剪贴板，刷新一跑这条文字卡就原样回来——图清了（系统剪贴板里没图可同步），文字还挂着。② `refresh()` 是异步的（后台线程读历史、再 post 回主线程 rebuild），清空前已经在路上的旧刷新线程读到的还是旧列表，它的 post 晚于清空回来，就会把删掉的卡片又画回去。修法：清空历史的同时把系统剪贴板也清空（`clearPrimaryClip`，API 28+，本工程 minSdk 28），再把 sync 的“已同步 URI”记号清掉，代次 +1 让在路上的旧刷新全部作废，最后 `refresh()` 立即重建——图片卡和文字卡同一帧消失，不用关面板。
+5. **图片编辑器**：① 工具栏更矮 + 有退出了：按钮 32dp → 28dp、工具栏内边距 8dp → 上下 4dp、色块 24dp → 20dp、子行间距 6dp → 4dp；第一排最右加了一个红色底的 **✕** 退出按钮，点一下直接丢弃本次编辑、回裁剪流程（和旧“取消”同一个动作），旧的取消按钮随之删掉，不留两个退出入口。② 马赛克只剩两种：**像素**和**高斯模糊**——v8 的磨砂和模糊都删了。高斯是真的：3 遍可分离 box blur 近似高斯（单遍 box 是方波核，3 遍卷积后接近高斯分布），先把图下采样到 1/4 再 blur（省 16 倍计算量），最后放大回原尺寸；不是 v8 那种“缩到 1/8 再放大”的缩放 trick。选择行只剩“像素 / 高斯模糊”。
+6. **OCR 分词快点失灵**：根因是词片在 ScrollView 里，点按归 FlowLayout 的触摸处理，但 DOWN 时没调 `requestDisallowInterceptTouchEvent`。快点时手指难免抖一下，位移一超 ScrollView 的 8dp 触摸阈值，ScrollView 就把这串手势抢走当滚动，FlowLayout 只收到 ACTION_CANCEL，轻点切换就丢了——点得越快抖得越多，丢得越多。修法：DOWN 落在词片上就立刻禁掉父 ScrollView 的抢夺，UP/CANCEL 再放开；翻页仍从词间空隙拖（那里 DOWN 返回 false，本来就归 ScrollView）。另外 `applySelection()` 改成只刷变了的词片，不再每次全量 new 背景（词多时一次点按上百次分配，全在主线程，快点时也会丢点按）。
+7. **光标：删除直接落位**：v8 的分类要求“小距离 + 300ms 内 + 在末尾/文本刚变”才算打字；打错后停顿一下再删（sinceLast > 300ms），或删的位置跨了行（dist > 40px），就被当成“跳跃”，按 120ms 从 current 滑过去——current 要是上一次滑动还没跑完的半路位置，光标先被拉回旧位置再快滑，看着就是猛地一跳、卡一下。本版：删除（文本变短）单独判，不管距离和间隔，一律直接落位、不滑，正在滑的也立刻取消；每次新目标进来，先拿系统光标 Drawable 当前真正的边界（onSelectionChanged 入口里系统还没动 bounds，那才是光标现在实际画着的位置）和记的 current 对——不一样就以系统边界为准重定基点，滑动永不从陈旧位置起滑。滑杆不变（时长 40–300ms 默认 120，宽度 1–4dp 默认 2），仍是真实系统光标，不画。
 
 ## v8.0 改了什么
 
