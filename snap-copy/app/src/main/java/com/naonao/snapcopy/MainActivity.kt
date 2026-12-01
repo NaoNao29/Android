@@ -71,7 +71,7 @@ import java.util.Locale
  *   下滑/左滑/右滑各绑一个动作）、立即截屏、权限直达行。
  * - 剪贴板：打开面板（走无障碍服务的 overlay，不 startActivity）、
  *   条数、保存文字、识别文字（最新一张图）、清空。
- * - 光标：开关、速度、LSPosed 直达、分步诊断（LSPosed / 模块启用 /
+ * - 光标：开关、时长/宽度、LSPosed 直达、分步诊断（LSPosed / 模块启用 /
  *   配置文件 / 已加载 App）、光标测试输入框、导出诊断。
  *
  * 权限行全部可点，点一下直接跳到对应的设置页（root 开 KernelSU、
@@ -193,10 +193,9 @@ class MainActivity : ComponentActivity() {
                 .append(if (Permissions.isLsposedInstalled(this)) "是" else "否").append("\n")
             sb.append("光标开关：")
                 .append(if (SnapPrefs.isCursorEnabled(this)) "开" else "关")
-                .append("，速度：").append(SnapPrefs.cursorSpeedMsPer100px(this))
-                .append("ms/100px，最短：").append(SnapPrefs.cursorMinMs(this))
-                .append("ms，最长：").append(SnapPrefs.cursorMaxMs(this))
-                .append("ms，插值：").append(SnapPrefs.cursorInterpolator(this).label).append("\n")
+                .append("，时长：").append(SnapPrefs.cursorDurationMs(this))
+                .append("ms，宽度：").append(SnapPrefs.cursorWidthDp(this))
+                .append("dp，插值：").append(SnapPrefs.cursorInterpolator(this).label).append("\n")
             sb.append("测试模式：").append(if (SnapPrefs.isCursorTestMode()) "开" else "关").append("\n")
             sb.append("配置文件 /data/local/tmp/snapcopy_cursor.json：\n")
             sb.append(diag?.configJson ?: "读不到（hook 将用默认：开启，120ms）").append("\n")
@@ -617,7 +616,7 @@ class MainActivity : ComponentActivity() {
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                "v6.0 · 截屏只存私有缓存，不进相册",
+                "v7.0 · 截屏只存私有缓存，不进相册",
                 fontSize = 12.sp,
                 color = Color.White.copy(alpha = 0.45f)
             )
@@ -777,9 +776,10 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun CursorTab(hazeState: HazeState, hookApps: List<HookApp>) {
         var cursorEnabled by remember { mutableStateOf(SnapPrefs.isCursorEnabled(this)) }
-        var cursorSpeed by remember { mutableStateOf(SnapPrefs.cursorSpeedMsPer100px(this).toFloat()) }
-        var cursorMin by remember { mutableStateOf(SnapPrefs.cursorMinMs(this).toFloat()) }
-        var cursorMax by remember { mutableStateOf(SnapPrefs.cursorMaxMs(this).toFloat()) }
+        // v7.0：和 iOS 微信插件一样的两个滑杆——时长 + 宽度。
+        // v6 的速度/最短/最长不再摆在前面，改成内部默认值。
+        var cursorDuration by remember { mutableStateOf(SnapPrefs.cursorDurationMs(this).toFloat()) }
+        var cursorWidth by remember { mutableStateOf(SnapPrefs.cursorWidthDp(this).toFloat()) }
         var cursorInterp by remember { mutableStateOf(SnapPrefs.cursorInterpolator(this)) }
         var diag by remember { mutableStateOf<CursorDiag?>(null) }
         var testMode by remember { mutableStateOf(SnapPrefs.isCursorTestMode()) }
@@ -818,7 +818,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     Text(
-                        "在任何 App 打字，系统光标都会平滑滑动。不画自己的光标，不改输入框，颜色粗细闪烁都还是系统自己的。",
+                        "在任何 App 打字，真实的系统光标会像 iOS 微信插件那个一样平滑滑动——不画自己的光标，不改输入框，颜色和闪烁都还是系统自己的；粗细由下面的宽度滑杆调（改的是系统光标本身的宽度）。",
                         fontSize = 13.sp,
                         color = Color.White.copy(alpha = 0.6f)
                     )
@@ -827,41 +827,35 @@ class MainActivity : ComponentActivity() {
                         fontSize = 13.sp,
                         color = Color.White.copy(alpha = 0.6f)
                     )
-                    // v6.0：固定时长滑杆改成按速度算——以前是固定 120ms，
-                    // 光标挪得近也要滑满 120ms（显得拖沓），挪得远 120ms 就滑完
-                    // （显得一跳），所以一下快一下慢。现在时长 = 距离÷100×速度，
-                    // 再夹在最短/最长之间，不管挪多远，滑的速度都是一样的。
+                    // v7.0：打字一顿一顿的修法——每次按键都开一个新动画、还没滑完
+                    // 下一次按键又来了，光标永远追不上。改成：一次按键只挪一个字宽
+                    // （< 8px）直接落位、不做动画；中等距离（< 40px）且正在连续打字
+                    // （上一次移动在 150ms 内）时长缩到 40ms；只有点一下换位置、
+                    // 跨行这种大距离移动，才用下面滑杆设的完整时长滑过去。
+                    // 另外动画进行时压住系统闪烁（不然滑到一半闪一下，看着也一顿一顿），
+                    // 一个输入框只留一个动画（新目标从当前正在画的位置接着滑）。
                     Text(
-                        "为什么之前一下快一下慢：以前是固定时长。短距离也得滑满 120ms（慢吞吞），长距离 120ms 就滑完（一跳一跳）。现在按速度算，不管多远滑的速度都一样。",
+                        "打字卡顿怎么修的：小距离（< 8px，一次按键一个字宽）直接落位不做动画；连续打字（150ms 内又动了）时长缩到 40ms；只有点一下换位置、跨行才用完整时长滑过去。动画时还压住系统闪烁，一个输入框只留一个动画。",
                         fontSize = 13.sp,
                         color = Color.White.copy(alpha = 0.6f)
                     )
-                    Text("速度：${cursorSpeed.toInt()}ms / 100px（20–200，越小越快）", fontSize = 14.sp, color = Color.White)
+                    Text("时长：${cursorDuration.toInt()}ms（40–300，滑动一次的基础时长）", fontSize = 14.sp, color = Color.White)
                     Slider(
-                        value = cursorSpeed,
+                        value = cursorDuration,
                         onValueChange = {
-                            cursorSpeed = it
-                            SnapPrefs.setCursorSpeedMsPer100px(this@MainActivity, it.toInt())
+                            cursorDuration = it
+                            SnapPrefs.setCursorDurationMs(this@MainActivity, it.toInt())
                         },
-                        valueRange = 20f..200f
+                        valueRange = 40f..300f
                     )
-                    Text("最短时长：${cursorMin.toInt()}ms（40–200）", fontSize = 14.sp, color = Color.White)
+                    Text("宽度：${cursorWidth.toInt()}dp（1–4，光标粗细）", fontSize = 14.sp, color = Color.White)
                     Slider(
-                        value = cursorMin,
+                        value = cursorWidth,
                         onValueChange = {
-                            cursorMin = it
-                            SnapPrefs.setCursorMinMs(this@MainActivity, it.toInt())
+                            cursorWidth = it
+                            SnapPrefs.setCursorWidthDp(this@MainActivity, it.toInt())
                         },
-                        valueRange = 40f..200f
-                    )
-                    Text("最长时长：${cursorMax.toInt()}ms（100–500）", fontSize = 14.sp, color = Color.White)
-                    Slider(
-                        value = cursorMax,
-                        onValueChange = {
-                            cursorMax = it
-                            SnapPrefs.setCursorMaxMs(this@MainActivity, it.toInt())
-                        },
-                        valueRange = 100f..500f
+                        valueRange = 1f..4f
                     )
                     Text("插值方式", fontSize = 14.sp, color = Color.White)
                     SnapPrefs.CursorInterpolator.values().forEach { interp ->
