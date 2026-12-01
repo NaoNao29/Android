@@ -61,6 +61,46 @@ class ClipboardPanelView(
     private var query = ""
     private val mainHandler = Handler(Looper.getMainLooper())
     private var openMenu: View? = null
+    /** v6.0：面板正在关闭时，刷新线程回主线程的 rebuild 不再执行——
+     * 之前关闭动画播着、广播一到就 rebuild，内容在淡出里重排，肉眼就是闪一下。 */
+    private var closing = false
+
+    /**
+     * v6.0：关闭被取消（面板重开）：恢复刷新。shutdown() 会注销广播接收器，
+     * 只把 closing 复位不够，接收器也得重新注册，不然面板开着时再复制
+     * 就收不到广播、不会实时刷新了。
+     */
+    fun cancelClose() {
+        closing = false
+        registerClipReceiver()
+    }
+
+    private fun registerClipReceiver() {
+        if (receiverRegistered) return
+        try {
+            context.registerReceiver(
+                clipChangedReceiver,
+                IntentFilter(SnapAccessibilityService.ACTION_CLIPBOARD_CHANGED),
+                Context.RECEIVER_NOT_EXPORTED
+            )
+            receiverRegistered = true
+        } catch (_: Exception) {
+        }
+    }
+    /**
+     * v6.0：关闭前调——先把剪贴板广播接收器注销、拦住还没回来的刷新，
+     * 服务再播淡出动画，动画里不会再有 rebuild 来打扰。
+     */
+    fun shutdown() {
+        closing = true
+        if (receiverRegistered) {
+            try {
+                context.unregisterReceiver(clipChangedReceiver)
+            } catch (_: Exception) {
+            }
+            receiverRegistered = false
+        }
+    }
 
     /**
      * v5.0：剪贴板一有新内容（截屏复制、裁剪复制、卡片重拷、文字复制）
@@ -75,23 +115,33 @@ class ClipboardPanelView(
     private var receiverRegistered = false
 
     override fun onDetachedFromWindow() {
-        if (receiverRegistered) {
-            try {
-                context.unregisterReceiver(clipChangedReceiver)
-            } catch (_: Exception) {
-            }
-            receiverRegistered = false
-        }
+        shutdown()
         super.onDetachedFromWindow()
     }
 
+    /**
+     * v6.0 根因：两列卡片一直看不见，就是这两行的 LayoutParams 写错了。
+     * columnLeft/columnRight 是 LinearLayout，LayoutParams(0, WRAP_CONTENT, 1f)
+     * 是 LinearLayout 的权重布局——但它俩是被塞进 leftWrap/rightWrap
+     * 两个 FrameLayout 里的。FrameLayout 收到不是自己家的 LayoutParams
+     * 会原样转一份：宽 0 留下、权重 1f 直接丢掉，两列实际宽 0px。
+     * 卡片都建出来了（所以左下角“ N 条”的计数一直是对的），
+     * 只是 0 宽所以一张都看不见。修法：直接给 FrameLayout 的
+     * LayoutParams(MATCH_PARENT, WRAP_CONTENT)，两列各占一半。
+     */
     private val columnLeft = LinearLayout(context).apply {
         orientation = VERTICAL
-        layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
     }
     private val columnRight = LinearLayout(context).apply {
         orientation = VERTICAL
-        layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
     }
     private val countText = TextView(context).apply {
         textSize = 13f
@@ -133,7 +183,8 @@ class ClipboardPanelView(
         }
         setPadding(dp(16), dp(12), dp(16), dp(12))
 
-        // 顶栏：标题 + 搜索开关 + 关闭
+        // 顶栏：标题 + 搜索开关 + 关闭（v6.0：三个按钮的点按区加到 48dp，
+        // 之前只有 8/4dp padding，实际可点高度不到 30dp，手指点不中）
         val header = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -149,7 +200,7 @@ class ClipboardPanelView(
             text = "⌕"
             textSize = 20f
             setTextColor(0xFFFFFFFF.toInt())
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener {
                 val show = searchField.visibility != View.VISIBLE
                 searchField.visibility = if (show) View.VISIBLE else View.GONE
@@ -165,14 +216,14 @@ class ClipboardPanelView(
             text = "↻"
             textSize = 20f
             setTextColor(0xFFFFFFFF.toInt())
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener { refresh() }
         }
         val closeBtn = TextView(context).apply {
             text = "✕"
             textSize = 20f
             setTextColor(0xFFFFFFFF.toInt())
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener { onClose() }
         }
         header.addView(title)
@@ -314,15 +365,7 @@ class ClipboardPanelView(
         addView(bottom)
 
         refresh()
-        try {
-            context.registerReceiver(
-                clipChangedReceiver,
-                IntentFilter(SnapAccessibilityService.ACTION_CLIPBOARD_CHANGED),
-                Context.RECEIVER_NOT_EXPORTED
-            )
-            receiverRegistered = true
-        } catch (_: Exception) {
-        }
+        registerClipReceiver()
     }
 
     private fun pillButton(label: String, onClick: () -> Unit): Button {
@@ -373,6 +416,7 @@ class ClipboardPanelView(
                 )
             }
             mainHandler.post {
+                if (closing) return@post
                 items = all
                 rebuild()
             }
@@ -536,6 +580,9 @@ class ClipboardPanelView(
         // 内容：图片按原图比例，文字大字
         when (item.type) {
             ClipType.IMAGE -> {
+                // v6.0：图片打不开时显示占位字，不再悄悄留一张空白卡；
+                // 解码成功后按宽高比把 ImageView 的高定死（之前只靠
+                // adjustViewBounds + WRAP_CONTENT，位图回来之前高度是 0）。
                 val image = ImageView(context).apply {
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     adjustViewBounds = true
@@ -549,16 +596,59 @@ class ClipboardPanelView(
                     }
                     clipToOutline = true
                 }
+                val placeholder = TextView(context).apply {
+                    text = "图片打不开"
+                    textSize = 13f
+                    setTextColor(0x99FFFFFF.toInt())
+                    gravity = Gravity.CENTER
+                    visibility = View.GONE
+                    layoutParams = LayoutParams(
+                        LayoutParams.MATCH_PARENT, dp(80)
+                    ).apply { topMargin = dp(4) }
+                }
                 card.addView(image)
+                card.addView(placeholder)
                 Thread {
-                    val bmp: Bitmap? = try {
-                        val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                        item.filePath?.let { BitmapFactory.decodeFile(it, opts) }
+                    var bmp: Bitmap? = null
+                    var aspect = 1f
+                    try {
+                        val path = item.filePath
+                        if (path != null) {
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeFile(path, bounds)
+                            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                                aspect = bounds.outWidth.toFloat() / bounds.outHeight
+                                var sample = 1
+                                while (bounds.outWidth / sample > 480) sample *= 2
+                                bmp = BitmapFactory.decodeFile(
+                                    path, BitmapFactory.Options().apply { inSampleSize = sample }
+                                )
+                            }
+                        }
                     } catch (_: Exception) {
-                        null
+                        bmp = null
                     }
+                    val decoded = bmp
+                    val ratio = aspect
                     mainHandler.post {
-                        if (bmp != null) image.setImageBitmap(bmp)
+                        if (closing) return@post
+                        if (decoded != null) {
+                            image.setImageBitmap(decoded)
+                            // 高度按列宽和宽高比定死，不等 measure 猜
+                            image.post {
+                                val w = image.width
+                                if (w > 0) {
+                                    val h = (w / ratio).toInt().coerceAtLeast(dp(60))
+                                    if (image.layoutParams.height != h) {
+                                        image.layoutParams =
+                                            LayoutParams(LayoutParams.MATCH_PARENT, h)
+                                        image.requestLayout()
+                                    }
+                                }
+                            }
+                        } else {
+                            placeholder.visibility = View.VISIBLE
+                        }
                     }
                 }.start()
             }
