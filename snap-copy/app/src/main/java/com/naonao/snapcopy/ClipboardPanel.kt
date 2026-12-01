@@ -1,6 +1,7 @@
 package com.naonao.snapcopy
 
 import android.content.BroadcastReceiver
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -64,6 +65,12 @@ class ClipboardPanelView(
     /** v6.0：面板正在关闭时，刷新线程回主线程的 rebuild 不再执行——
      * 之前关闭动画播着、广播一到就 rebuild，内容在淡出里重排，肉眼就是闪一下。 */
     private var closing = false
+    /** v9.0：刷新代次——每次点“清空全部”就 +1。refresh() 是异步的
+     * （后台线程读历史、再 post 回主线程 rebuild），清空前已经在路上
+     * 的旧刷新线程读到的还是清空前的旧列表，它的 post 要是晚于清空
+     * 回来，就会把删掉的卡片又画回去。代次对不上就直接丢弃，
+     * 只有最新一次 refresh 的结果才能上屏。 */
+    private var refreshGen = 0
 
     private fun registerClipReceiver() {
         if (receiverRegistered) return
@@ -350,7 +357,29 @@ class ClipboardPanelView(
             }
         })
         bottom.addView(pillButton("清空全部") {
+            // v9.0：之前只清历史文件 + meta，文字卡点完还留在屏上，
+            // 要关了面板才消失。根因有两个：
+            //   ① refresh() 每次都会把系统剪贴板里正有的文字当一条
+            //      “sysclip”临时卡片加到最前面（v5 的设计：不写历史，
+            //      点一下就能重拷）。只清历史不清系统剪贴板，刷新一跑
+            //      这条文字卡就原样回来——图清了（系统剪贴板里没图可同步），
+            //      文字还挂着。
+            //   ② refresh() 是异步的：清空前已经在路上的旧刷新线程读到
+            //      的还是旧列表，它的 post 晚于清空回来，就会把删掉的
+            //      卡片又画回去（见 refreshGen）。
+            // 修法：清空历史的同时把系统剪贴板也清空（clearPrimaryClip，
+            // API 28+，本工程 minSdk 28），再把 sync 的“已同步 URI”
+            // 记号清掉（不然下次再拷同一张图会被当成已同步而跳过），
+            // 代次 +1 让在路上的旧刷新全部作废，最后 refresh() 立即重建——
+            // 图片卡和文字卡同一帧消失，不用关面板。
             ClipboardHistory.clear(context)
+            try {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.clearPrimaryClip()
+            } catch (_: Exception) {
+            }
+            SnapPrefs.setLastSyncedClipUri(context, null)
+            refreshGen++
             refresh()
             Toast.makeText(context, "已清空", Toast.LENGTH_SHORT).show()
         })
@@ -382,12 +411,15 @@ class ClipboardPanelView(
 
     /**
      * 重新读历史（后台线程读，主线程重建卡片）。
+     * v9.0：代次检查——出发时记下 refreshGen，post 回来时对不上
+     * （中途有人点了“清空全部”）就直接丢弃，别把旧列表画回去。
      * v5.0：每次刷新都先做两件事——① 把系统剪贴板里正有的图片同步
      * 进历史（别的 App 拷的图也能在面板里看到）；② 系统剪贴板里
      * 正有文字、历史里又没有它时，当一条临时卡片放最前面（不写
      * 历史，关面板就没了，点一下就能重新复制它）。
      */
     fun refresh() {
+        val gen = refreshGen
         Thread {
             ClipboardHistory.syncFromSystemClipboard(context)
             val all = ClipboardHistory.listItems(context).toMutableList()
@@ -408,7 +440,7 @@ class ClipboardPanelView(
                 )
             }
             mainHandler.post {
-                if (closing) return@post
+                if (closing || gen != refreshGen) return@post
                 items = all
                 rebuild()
             }
