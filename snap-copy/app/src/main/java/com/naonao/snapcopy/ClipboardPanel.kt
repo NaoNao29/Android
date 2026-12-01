@@ -65,16 +65,6 @@ class ClipboardPanelView(
      * 之前关闭动画播着、广播一到就 rebuild，内容在淡出里重排，肉眼就是闪一下。 */
     private var closing = false
 
-    /**
-     * v6.0：关闭被取消（面板重开）：恢复刷新。shutdown() 会注销广播接收器，
-     * 只把 closing 复位不够，接收器也得重新注册，不然面板开着时再复制
-     * 就收不到广播、不会实时刷新了。
-     */
-    fun cancelClose() {
-        closing = false
-        registerClipReceiver()
-    }
-
     private fun registerClipReceiver() {
         if (receiverRegistered) return
         try {
@@ -88,8 +78,10 @@ class ClipboardPanelView(
         }
     }
     /**
-     * v6.0：关闭前调——先把剪贴板广播接收器注销、拦住还没回来的刷新，
-     * 服务再播淡出动画，动画里不会再有 rebuild 来打扰。
+     * v6.0：关闭前调——先把剪贴板广播接收器注销、拦住还没回来的刷新。
+     * v8.0：关闭动画已删（closeClipboardOverlay 立即移除），shutdown 后
+     * 面板立刻从 WindowManager 摘掉，closing 拦的是摘掉前一刻已经在
+     * 路上的刷新/解码回调，别让它们在摘掉的瞬间改布局。
      */
     fun shutdown() {
         closing = true
@@ -635,7 +627,12 @@ class ClipboardPanelView(
                         if (decoded != null) {
                             image.setImageBitmap(decoded)
                             // 高度按列宽和宽高比定死，不等 measure 猜
+                            // v8.0：内层 post 也要查 closing——外层 post 查过
+                            // 不代表这里还活着：解码在关闭前一刻完成，内层
+                            // post 回来时面板可能已经在关了，再 requestLayout
+                            // 就是关闭过程中的一次内容跳变（闪一下的第三条路）。
                             image.post {
+                                if (closing) return@post
                                 val w = image.width
                                 if (w > 0) {
                                     val h = (w / ratio).toInt().coerceAtLeast(dp(60))
