@@ -195,7 +195,7 @@ class MainActivity : ComponentActivity() {
                 .append(if (SnapPrefs.isCursorEnabled(this)) "开" else "关")
                 .append("，时长：").append(SnapPrefs.cursorDurationMs(this))
                 .append("ms，宽度：").append(SnapPrefs.cursorWidthDp(this))
-                .append("dp，插值：").append(SnapPrefs.cursorInterpolator(this).label).append("\n")
+                .append("dp（v8.0：帧循环恒定速度，插值已停用）\n")
             sb.append("测试模式：").append(if (SnapPrefs.isCursorTestMode()) "开" else "关").append("\n")
             sb.append("配置文件 /data/local/tmp/snapcopy_cursor.json：\n")
             sb.append(diag?.configJson ?: "读不到（hook 将用默认：开启，120ms）").append("\n")
@@ -780,7 +780,6 @@ class MainActivity : ComponentActivity() {
         // v6 的速度/最短/最长不再摆在前面，改成内部默认值。
         var cursorDuration by remember { mutableStateOf(SnapPrefs.cursorDurationMs(this).toFloat()) }
         var cursorWidth by remember { mutableStateOf(SnapPrefs.cursorWidthDp(this).toFloat()) }
-        var cursorInterp by remember { mutableStateOf(SnapPrefs.cursorInterpolator(this)) }
         var diag by remember { mutableStateOf<CursorDiag?>(null) }
         var testMode by remember { mutableStateOf(SnapPrefs.isCursorTestMode()) }
         @Suppress("UNUSED_VARIABLE")
@@ -827,15 +826,16 @@ class MainActivity : ComponentActivity() {
                         fontSize = 13.sp,
                         color = Color.White.copy(alpha = 0.6f)
                     )
-                    // v7.0：打字一顿一顿的修法——每次按键都开一个新动画、还没滑完
-                    // 下一次按键又来了，光标永远追不上。改成：一次按键只挪一个字宽
-                    // （< 8px）直接落位、不做动画；中等距离（< 40px）且正在连续打字
-                    // （上一次移动在 150ms 内）时长缩到 40ms；只有点一下换位置、
-                    // 跨行这种大距离移动，才用下面滑杆设的完整时长滑过去。
-                    // 另外动画进行时压住系统闪烁（不然滑到一半闪一下，看着也一顿一顿），
-                    // 一个输入框只留一个动画（新目标从当前正在画的位置接着滑）。
+                    // v8.0：光标彻底重构。旧版每次按键都开一个新动画、还没滑完
+                    // 下一次按键又来了，光标永远追不上，打字一顿一顿。现在：
+                    // 打字（小距离、连续、光标在文本末尾或文本刚变过）直接落位、
+                    // 完全不做动画；只有点一下换位置、方向键、选区变化、拖动、
+                    // 大距离移动才滑。滑动也不再每次建动画——一个输入框一份
+                    // 状态（目标位置 + 当前位置），一个 Choreographer 帧循环
+                    // 每帧按恒定速度（总距离 ÷ 时长）把当前位置推向目标，
+                    // 到了就停；新目标来了从当前位置重新算速度，不重叠动画。
                     Text(
-                        "打字卡顿怎么修的：小距离（< 8px，一次按键一个字宽）直接落位不做动画；连续打字（150ms 内又动了）时长缩到 40ms；只有点一下换位置、跨行才用完整时长滑过去。动画时还压住系统闪烁，一个输入框只留一个动画。",
+                        "v8.0 重构：打字直接落位、不做动画（光标在文本末尾、一次按键挪一个字宽时）；只有点一下换位置、方向键、选区变化、大距离移动才滑。滑动由一个帧循环按恒定速度推过去，不再每次按键开一个新动画——旧版就是每次开动画、永远追不上，才一顿一顿。",
                         fontSize = 13.sp,
                         color = Color.White.copy(alpha = 0.6f)
                     )
@@ -857,25 +857,6 @@ class MainActivity : ComponentActivity() {
                         },
                         valueRange = 1f..4f
                     )
-                    Text("插值方式", fontSize = 14.sp, color = Color.White)
-                    SnapPrefs.CursorInterpolator.values().forEach { interp ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    cursorInterp = interp
-                                    SnapPrefs.setCursorInterpolator(this@MainActivity, interp)
-                                }
-                                .padding(vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(interp.label, fontSize = 15.sp, color = Color.White)
-                            if (interp == cursorInterp) {
-                                Text("✓", fontSize = 15.sp, color = Color(0xFF0A84FF))
-                            }
-                        }
-                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         DarkGlassButton(
                             text = "打开 LSPosed",
