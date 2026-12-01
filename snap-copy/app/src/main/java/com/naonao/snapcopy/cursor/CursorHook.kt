@@ -7,7 +7,10 @@ import android.graphics.Canvas
 import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.text.InputType
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.Interpolator
+import android.view.animation.LinearInterpolator
 import android.widget.TextView
 import com.naonao.snapcopy.SnapPrefs
 import de.robv.android.xposed.IXposedHookLoadPackage
@@ -28,13 +31,21 @@ import java.util.WeakHashMap
  * 把系统光标 Drawable 的边界从旧位置插值滑到新位置，每帧 invalidate 一下。
  * 颜色、粗细、闪烁都还是系统自己的，所以不会出现两条光标打架。
  *
+ * v6.0：动画改成按速度算时长（用户说之前一下快一下慢）。
+ * 固定时长的毛病：短距离也得滑满 120ms（显得拖沓）、长距离 120ms
+ * 就滑完（显得一跳一跳）——同样一个时长，距离不同体感速度就不同。
+ * 现在：时长 = 光标要滑的距离 ÷ 100 × 速度（ms/100px），
+ * 再夹在最短/最长之间；速度、上下限、插值方式都在 App 光标页里可调，
+ * 配置还是走 /data/local/tmp/snapcopy_cursor.json（App 改完就重写）。
+ *
  * v4.0 重新整理（v1–v3 全都没效果，逐个环节排障）：
  *
  * (a) 配置通道：只读 /data/local/tmp/snapcopy_cursor.json（App 改开关/速度、
  *     打开 App、开机时都会经 su 写一份，chmod 644）。v2/v3 还读的
  *     /sdcard/Android/data/com.naonao.snapcopy/files/cursor.json 在
  *     Android 11+ 分区存储下别的 App 根本读不到，hook 里已彻底删掉这条路。
- *     读不到文件时回退 XSharedPreferences，再读不到默认开启 120ms。
+ *     读不到文件时回退 XSharedPreferences，再读不到默认开启（速度 60ms/100px，
+ *     最短 60ms，最长 250ms，减速插值）。
  *     marker 文件也只写 /data/local/tmp（snapcopy_hook_<包名>.txt），
  *     /sdcard 那份同样删掉——App 经 su 读 /tmp 才能看到。
  *
@@ -62,7 +73,26 @@ class CursorHook : IXposedHookLoadPackage {
     private val animators = WeakHashMap<Any, ValueAnimator>()
     private val lastBounds = WeakHashMap<Any, Rect>()
 
-    private data class CursorConfig(val enabled: Boolean, val durationMs: Int)
+    /** v6.0：速度制——时长由距离和速度算出来，不再是固定值。 */
+    private data class CursorConfig(
+        val enabled: Boolean,
+        val speedMsPer100px: Int,
+        val minMs: Int,
+        val maxMs: Int,
+        val interpolator: String
+    ) {
+        /** 这次要滑的距离（px）对应多长动画：距离÷100×速度，夹在上下限之间。 */
+        fun durationFor(distancePx: Float): Long {
+            val raw = distancePx / 100f * speedMsPer100px
+            return raw.toLong().coerceIn(minMs.toLong(), maxMs.toLong())
+        }
+
+        fun interpolator(): Interpolator = when (interpolator) {
+            "linear" -> LinearInterpolator()
+            "accelerate_decelerate" -> AccelerateDecelerateInterpolator()
+            else -> DecelerateInterpolator()
+        }
+    }
 
     private var cachedConfig: CursorConfig? = null
     private var cachedAt = 0L
@@ -206,15 +236,17 @@ class CursorHook : IXposedHookLoadPackage {
     }
 
     /**
-     * 读配置：/data/local/tmp 的 JSON → XSharedPreferences → 默认开启 120ms。
+     * 读配置：/data/local/tmp 的 JSON → XSharedPreferences → 默认
+     * （开启，速度 60ms/100px，最短 60ms，最长 250ms，减速插值）。
      * 2 秒缓存一次，打字时不会每次按键都读文件。
+     * 兼容老 JSON（只有 durationMs 的）：当成速度用不上，直接走默认速度。
      */
     private fun loadConfig(): CursorConfig {
         val now = System.currentTimeMillis()
         val cached = cachedConfig
         if (cached != null && now - cachedAt < 2000) return cached
         val config = readConfigFromTmp() ?: readConfigFromXSharedPrefs()
-            ?: CursorConfig(true, 120)
+            ?: CursorConfig(true, 60, 60, 250, "decelerate")
         cachedConfig = config
         cachedAt = now
         return config
@@ -230,10 +262,18 @@ class CursorHook : IXposedHookLoadPackage {
                 text.contains("\"enabled\":false") -> false
                 else -> return null
             }
-            val duration = Regex("\"durationMs\":(\\d+)")
+            val speed = Regex("\"speedMsPer100px\":(\\d+)")
                 .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                ?.coerceIn(60, 250) ?: 120
-            CursorConfig(enabled, duration)
+                ?.coerceIn(20, 200) ?: 60
+            val minMs = Regex("\"minMs\":(\\d+)")
+                .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.coerceIn(40, 200) ?: 60
+            val maxMs = Regex("\"maxMs\":(\\d+)")
+                .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.coerceIn(100, 500) ?: 250
+            val interpolator = Regex("\"interpolator\":\"([a-z_]+)\"")
+                .find(text)?.groupValues?.getOrNull(1) ?: "decelerate"
+            CursorConfig(enabled, speed, minMs, maxMs, interpolator)
         } catch (_: Exception) {
             null
         }
@@ -247,7 +287,10 @@ class CursorHook : IXposedHookLoadPackage {
             if (!prefs.file.exists()) return null
             CursorConfig(
                 prefs.getBoolean(SnapPrefs.KEY_CURSOR_ENABLED, false),
-                prefs.getInt(SnapPrefs.KEY_CURSOR_DURATION_MS, 120).coerceIn(60, 250)
+                prefs.getInt(SnapPrefs.KEY_CURSOR_SPEED_MS_PER_100PX, 60).coerceIn(20, 200),
+                prefs.getInt(SnapPrefs.KEY_CURSOR_MIN_MS, 60).coerceIn(40, 200),
+                prefs.getInt(SnapPrefs.KEY_CURSOR_MAX_MS, 250).coerceIn(100, 500),
+                prefs.getString(SnapPrefs.KEY_CURSOR_INTERPOLATOR, "decelerate") ?: "decelerate"
             )
         } catch (_: Exception) {
             null
@@ -257,7 +300,6 @@ class CursorHook : IXposedHookLoadPackage {
     private fun animateCursor(param: XC_MethodHook.MethodHookParam) {
         val config = loadConfig()
         if (!config.enabled) return
-        val duration = config.durationMs.toLong()
         val editor = param.thisObject
 
         val textView = try {
@@ -291,9 +333,15 @@ class CursorHook : IXposedHookLoadPackage {
 
         // 打字快时取消上一次动画，从当前位置接着滑，不会越滑越慢
         animators[editor]?.cancel()
+        // v6.0：时长按这次要滑的距离算——同样一个速度，滑得远就久一点、
+        // 滑得近就短一点，体感速度始终一样，不会一下快一下慢。
+        val distance = kotlin.math.hypot(
+            (target.centerX() - start.centerX()).toFloat(),
+            (target.centerY() - start.centerY()).toFloat()
+        )
         val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            this.duration = duration
-            interpolator = DecelerateInterpolator()
+            this.duration = config.durationFor(distance)
+            interpolator = config.interpolator()
             addUpdateListener {
                 val f = it.animatedValue as Float
                 drawable.bounds = Rect(
