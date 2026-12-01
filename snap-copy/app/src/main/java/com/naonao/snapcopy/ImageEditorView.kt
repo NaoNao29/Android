@@ -31,9 +31,11 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
     enum class Tool { TEXT, MOSAIC, DOODLE, ARROW, SHAPE }
     enum class ShapeKind { RECT, CIRCLE, LINE }
 
-    /** v8.0：马赛克效果。PIXEL 像素块（原来唯一的一种）/ FROSTED 磨砂
-     * （模糊底 + 35% 白，磨砂透明质感）/ BLUR  plain 模糊。 */
-    enum class MosaicEffect { PIXEL, FROSTED, BLUR }
+    /** v9.0：马赛克效果只剩两种——PIXEL 像素块 / GAUSSIAN 高斯模糊。
+     * v8 的 FROSTED 磨砂和 BLUR 模糊都删了（用户点名要高斯模糊）。
+     * 高斯不是“缩到 1/8 再放大”的缩放 trick，是 3 遍可分离 box blur
+     * 近似高斯（见下面的 gaussianBitmap / boxBlur）。 */
+    enum class MosaicEffect { PIXEL, GAUSSIAN }
 
     var tool: Tool = Tool.DOODLE
     var strokeColor: Int = Color.WHITE
@@ -54,13 +56,79 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
         Bitmap.createScaledBitmap(small, base.width, base.height, false)
     }
 
-    // v8.0：模糊底（磨砂和模糊共用）：缩到 1/8 再有滤镜放大回原尺寸，
-    // 就是平滑的模糊。磨砂 = 这张模糊底 + 35% 白色覆盖。
-    private val blurBitmap: Bitmap by lazy {
-        val small = Bitmap.createScaledBitmap(
-            base, max(1, base.width / 8), max(1, base.height / 8), true
+    // v9.0：真正的高斯模糊——3 遍可分离 box blur 近似高斯。
+    // 单遍 box 是方波核，3 遍卷积后接近高斯分布（中心极限定理的老办法）。
+    // 先把图下采样到 1/4（模糊不需要全分辨率，省 16 倍计算量），
+    // 3 遍 blur 后再放大回原尺寸。不是 v8 那种“缩到 1/8 再放大”的 trick。
+    private val gaussianBitmap: Bitmap by lazy {
+        var bmp = Bitmap.createScaledBitmap(
+            base, max(1, base.width / 4), max(1, base.height / 4), true
         )
-        Bitmap.createScaledBitmap(small, base.width, base.height, true)
+        repeat(3) { bmp = boxBlur(bmp, 9) }
+        Bitmap.createScaledBitmap(bmp, base.width, base.height, true)
+    }
+
+    /** 一遍可分离 box blur：横向 + 纵向各一次滑动窗口均值滤波，O(w*h)。
+     * 边缘用夹取复制（clamp），四个通道分别求和再除。 */
+    private fun boxBlur(src: Bitmap, radius: Int): Bitmap {
+        val w = src.width
+        val h = src.height
+        val pixels = IntArray(w * h)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+        val tmp = IntArray(w * h)
+        val div = radius * 2 + 1
+        // 横向：每行滑动窗口
+        for (y in 0 until h) {
+            val row = y * w
+            var aSum = 0
+            var rSum = 0
+            var gSum = 0
+            var bSum = 0
+            for (i in -radius..radius) {
+                val c = pixels[row + i.coerceIn(0, w - 1)]
+                aSum += c ushr 24
+                rSum += (c shr 16) and 0xFF
+                gSum += (c shr 8) and 0xFF
+                bSum += c and 0xFF
+            }
+            for (x in 0 until w) {
+                tmp[row + x] = ((aSum / div) shl 24) or ((rSum / div) shl 16) or
+                    ((gSum / div) shl 8) or (bSum / div)
+                val remove = pixels[row + (x - radius).coerceIn(0, w - 1)]
+                val add = pixels[row + (x + radius + 1).coerceIn(0, w - 1)]
+                aSum += (add ushr 24) - (remove ushr 24)
+                rSum += ((add shr 16) and 0xFF) - ((remove shr 16) and 0xFF)
+                gSum += ((add shr 8) and 0xFF) - ((remove shr 8) and 0xFF)
+                bSum += (add and 0xFF) - (remove and 0xFF)
+            }
+        }
+        // 纵向：每列滑动窗口
+        for (x in 0 until w) {
+            var aSum = 0
+            var rSum = 0
+            var gSum = 0
+            var bSum = 0
+            for (i in -radius..radius) {
+                val c = tmp[i.coerceIn(0, h - 1) * w + x]
+                aSum += c ushr 24
+                rSum += (c shr 16) and 0xFF
+                gSum += (c shr 8) and 0xFF
+                bSum += c and 0xFF
+            }
+            for (y in 0 until h) {
+                pixels[y * w + x] = ((aSum / div) shl 24) or ((rSum / div) shl 16) or
+                    ((gSum / div) shl 8) or (bSum / div)
+                val remove = tmp[(y - radius).coerceIn(0, h - 1) * w + x]
+                val add = tmp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+                aSum += (add ushr 24) - (remove ushr 24)
+                rSum += ((add shr 16) and 0xFF) - ((remove shr 16) and 0xFF)
+                gSum += ((add shr 8) and 0xFF) - ((remove shr 8) and 0xFF)
+                bSum += (add and 0xFF) - (remove and 0xFF)
+            }
+        }
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(pixels, 0, w, 0, 0, w, h)
+        return out
     }
 
     private sealed class Op
@@ -202,8 +270,7 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
             }
             is MosaicOp -> {
                 // 每一点画一个圆形切片，刷子划过的地方就打码；效果看
-                // MosaicOp.effect：像素 = 像素化图，模糊 = 平滑模糊图，
-                // 磨砂 = 模糊图 + 35% 白色覆盖（磨砂透明质感）。
+                // MosaicOp.effect：像素 = 像素化图，高斯模糊 = 真高斯模糊图。
                 val path = Path()
                 for (p in op.points) {
                     path.addCircle(p.x, p.y, op.brushPx / 2f, Path.Direction.CW)
@@ -212,15 +279,7 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                 canvas.clipPath(path)
                 when (op.effect) {
                     MosaicEffect.PIXEL -> canvas.drawBitmap(mosaicBitmap, 0f, 0f, null)
-                    MosaicEffect.BLUR -> canvas.drawBitmap(blurBitmap, 0f, 0f, null)
-                    MosaicEffect.FROSTED -> {
-                        canvas.drawBitmap(blurBitmap, 0f, 0f, null)
-                        val white = Paint().apply {
-                            color = Color.WHITE
-                            alpha = 90 // 约 35%
-                        }
-                        canvas.drawRect(0f, 0f, base.width.toFloat(), base.height.toFloat(), white)
-                    }
+                    MosaicEffect.GAUSSIAN -> canvas.drawBitmap(gaussianBitmap, 0f, 0f, null)
                 }
                 canvas.restore()
             }
