@@ -202,15 +202,16 @@ object SnapPrefs {
     }
 
     /**
-     * v8.0：剪贴板面板整体缩放（0.7–1.5）。KEY_PANEL_W/H 存的是缩放前的
+     * v8.0：剪贴板面板整体缩放（0.5–2.0，v11.0：原来 0.7–1.5，用户要
+     * 更小也能更小、更大也能更大）。KEY_PANEL_W/H 存的是缩放前的
      * 基准尺寸（1.0 倍时的窗口内容尺寸），窗口实际尺寸 = 基准 × scale，
      * 面板内容按同一倍数整体缩放（文字/卡片/tab 一起变，不重排）。
      */
     fun panelScale(context: Context): Float =
-        prefs(context).getFloat(KEY_PANEL_SCALE, 1f).coerceIn(0.7f, 1.5f)
+        prefs(context).getFloat(KEY_PANEL_SCALE, 1f).coerceIn(0.5f, 2.0f)
 
     fun setPanelScale(context: Context, scale: Float) {
-        prefs(context).edit().putFloat(KEY_PANEL_SCALE, scale.coerceIn(0.7f, 1.5f)).apply()
+        prefs(context).edit().putFloat(KEY_PANEL_SCALE, scale.coerceIn(0.5f, 2.0f)).apply()
     }
 
     fun resetPanelRect(context: Context) {
