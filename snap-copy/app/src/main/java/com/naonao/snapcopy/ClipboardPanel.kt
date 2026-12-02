@@ -72,6 +72,31 @@ class ClipboardPanelView(
      * 只有最新一次 refresh 的结果才能上屏。 */
     private var refreshGen = 0
 
+    /**
+     * v12.1：快照磨砂底 + 拖动“抬起”态。
+     * setFrostBackground：有磨砂图就用磨砂 + 玻璃层，没有就回退纯玻璃底；
+     * refresh() 只重建卡片，不碰 background，磨砂不会被刷新刷掉。
+     * setLifted：拖动中描边/高光更亮一档（GlassKit lifted），看着像浮起来了；
+     * 磨砂有就带着磨砂一起换，没磨砂就换纯玻璃底——磨砂不会丢。
+     */
+    private var currentFrost: Bitmap? = null
+    fun setFrostBackground(frost: Bitmap?) {
+        currentFrost = frost
+        background = if (frost != null) {
+            GlassKit.panelBackgroundWithFrost(context, 24, frost)
+        } else {
+            GlassKit.panelBackground(context, 24)
+        }
+    }
+    fun setLifted(lifted: Boolean) {
+        val frost = currentFrost
+        background = if (frost != null) {
+            GlassKit.panelBackgroundWithFrost(context, 24, frost, lifted = lifted)
+        } else {
+            GlassKit.panelBackground(context, 24, lifted = lifted)
+        }
+    }
+
     private fun registerClipReceiver() {
         if (receiverRegistered) return
         try {
@@ -222,6 +247,10 @@ class ClipboardPanelView(
             setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener { onClose() }
         }
+        // v12.1：三个顶栏按钮按压回缩。
+        OverlayAnim.pressFeedback(searchBtn, 0.9f)
+        OverlayAnim.pressFeedback(refreshBtn, 0.9f)
+        OverlayAnim.pressFeedback(closeBtn, 0.9f)
         header.addView(title)
         header.addView(refreshBtn)
         header.addView(searchBtn)
@@ -256,7 +285,7 @@ class ClipboardPanelView(
                     setColor(
                         when {
                             !enabled -> 0x0FFFFFFF.toInt()
-                            target != null && tab == target -> 0xFF0A84FF.toInt()
+                            target != null && tab == target -> GlassKit.PRIMARY_GREEN
                             else -> 0x1FFFFFFF.toInt()
                         }
                     )
@@ -272,6 +301,8 @@ class ClipboardPanelView(
                         refresh()
                     }
                 }
+                // v12.1：按压回缩。
+                OverlayAnim.pressFeedback(this, 0.94f)
             }
         }
         tabs.addView(tabChip("全部", ClipTab.ALL))
@@ -552,6 +583,8 @@ class ClipboardPanelView(
                     openMenu = null
                     action()
                 }
+                // v12.1：菜单项按压回缩。
+                OverlayAnim.pressFeedback(this, 0.97f)
             }
             menu.addView(tv)
         }
@@ -702,6 +735,8 @@ class ClipboardPanelView(
             SnapAccessibilityService.requestPaste(context)
             true
         }
+        // v12.1：卡片按压回缩（轻一点，0.98）。
+        OverlayAnim.pressFeedback(card, 0.98f)
         return card
     }
 
