@@ -43,12 +43,12 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
     var strokeColor: Int = 0xFFFF5252.toInt()
     var strokeWidthDp: Float = 8f
     var shapeKind: ShapeKind = ShapeKind.RECT
-    var mosaicEffect: MosaicEffect = MosaicEffect.PIXEL
+    var mosaicEffect: MosaicEffect = MosaicEffect.GAUSSIAN
     /** v11.0：矩形圆角（滑杆 0–40dp，默认 0 = 直角），画矩形时用。 */
     var rectCornerRadiusDp: Float = 0f
-    /** v11.0：高斯模糊强度（滑杆 4–32，默认 12）= box blur 的半径
-     * （1/4 分辨率下的 px）。改了就清缓存，下次画的时候按新半径重算。 */
-    var gaussianRadius: Int = 12
+    /** v11.0：高斯模糊强度（滑杆 4–32）= box blur 的半径（1/4 分辨率下的 px）。
+     * v12.2：默认改成最低 4（原来默认 12）；改了就清缓存，下次画的时候按新半径重算。 */
+    var gaussianRadius: Int = 4
         set(value) {
             val v = value.coerceIn(4, 32)
             if (field != v) {
