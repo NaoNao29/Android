@@ -47,7 +47,23 @@ object ScreenshotHelper {
      * 历史那步就会悄悄失败（ClipboardHistory.add 吞异常）。644 后
      * App 一定能读，历史一定写得进去。 */
     fun takeScreenshot(context: Context): File? {
-        val out = File(shotsDir(context), "shot_${System.currentTimeMillis()}.png")
+        val out = takeScreenshotFile(context, "shot_")
+        if (out != null) {
+            // v3.0：记下上次截图，供悬浮球“钉住上次截图”用。
+            SnapPrefs.setLastShotPath(context, out.absolutePath)
+        }
+        return out
+    }
+
+    /**
+     * v12.1：只截屏、不记“上次截图”——磨砂快照用的临时截屏，不能把
+     * “钉住上次截图”指到一张磨砂临时图上。文件调用方自己删。
+     */
+    fun takeScreenshotRaw(context: Context): File? = takeScreenshotFile(context, "frost_")
+
+    /** su 截屏 + chmod 644 的公共实现（takeScreenshot / takeScreenshotRaw 共用）。 */
+    private fun takeScreenshotFile(context: Context, prefix: String): File? {
+        val out = File(shotsDir(context), "${prefix}${System.currentTimeMillis()}.png")
         return try {
             val proc = Runtime.getRuntime().exec(
                 arrayOf("su", "-c", "screencap -p ${out.absolutePath}")
@@ -61,8 +77,6 @@ object ScreenshotHelper {
                     chmod.waitFor()
                 } catch (_: Exception) {
                 }
-                // v3.0：记下上次截图，供悬浮球“钉住上次截图”用。
-                SnapPrefs.setLastShotPath(context, out.absolutePath)
                 out
             } else null
         } catch (_: Exception) {
