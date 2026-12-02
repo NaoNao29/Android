@@ -3,7 +3,6 @@ package com.naonao.snapcopy
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
@@ -34,19 +33,39 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
     /** v9.0：马赛克效果只剩两种——PIXEL 像素块 / GAUSSIAN 高斯模糊。
      * v8 的 FROSTED 磨砂和 BLUR 模糊都删了（用户点名要高斯模糊）。
      * 高斯不是“缩到 1/8 再放大”的缩放 trick，是 3 遍可分离 box blur
-     * 近似高斯（见下面的 gaussianBitmap / boxBlur）。 */
+     * 近似高斯（见下面的 gaussianBitmapFor / boxBlur）。 */
     enum class MosaicEffect { PIXEL, GAUSSIAN }
 
     var tool: Tool = Tool.DOODLE
-    var strokeColor: Int = Color.WHITE
+    /** v11.0：默认颜色从白色改成红色（所有带颜色的工具共用这一个默认值）。 */
+    var strokeColor: Int = 0xFFFF5252.toInt()
     var strokeWidthDp: Float = 8f
     var shapeKind: ShapeKind = ShapeKind.RECT
     var mosaicEffect: MosaicEffect = MosaicEffect.PIXEL
+    /** v11.0：矩形圆角（滑杆 0–40dp，默认 0 = 直角），画矩形时用。 */
+    var rectCornerRadiusDp: Float = 0f
+    /** v11.0：高斯模糊强度（滑杆 4–32，默认 12）= box blur 的半径
+     * （1/4 分辨率下的 px）。改了就清缓存，下次画的时候按新半径重算。 */
+    var gaussianRadius: Int = 12
+        set(value) {
+            val v = value.coerceIn(4, 32)
+            if (field != v) {
+                field = v
+                invalidate()
+            }
+        }
 
-    /** 文字工具点画布时回调（Bitmap 坐标），由外层弹输入框，输完调 addText。 */
+    /** 文字工具点画布时回调（Bitmap 坐标），由外层弹输入框：
+     * 先调 startLiveText 在画布上放一个空文字 Op，边打字边
+     * updateLiveText 实时改它，确定 endLiveText(keep = true) 保留，
+     * 取消 endLiveText(keep = false) 删掉。 */
     var onRequestText: ((Float, Float) -> Unit)? = null
 
-    private val base: Bitmap = source.copy(Bitmap.Config.ARGB_8888, true)
+    /** v11.0：传进来的图直接当底图用，不再 copy 一份——底图在
+     * 整个编辑过程里只被读、从不被改（Op 都画在 render 的新图上），
+     * 之前那份全尺寸 copy 白白占一次主线程（大图几十毫秒，点“编辑”
+     * 延迟的一部分就来自它）。调用方把图交过来后就不要再 recycle 它。 */
+    private val base: Bitmap = source
 
     // 马赛克用的像素化图：先缩到 1/16 再无滤镜放大回原尺寸，就是方块。
     private val mosaicBitmap: Bitmap by lazy {
@@ -56,16 +75,24 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
         Bitmap.createScaledBitmap(small, base.width, base.height, false)
     }
 
-    // v9.0：真正的高斯模糊——3 遍可分离 box blur 近似高斯。
-    // 单遍 box 是方波核，3 遍卷积后接近高斯分布（中心极限定理的老办法）。
-    // 先把图下采样到 1/4（模糊不需要全分辨率，省 16 倍计算量），
-    // 3 遍 blur 后再放大回原尺寸。不是 v8 那种“缩到 1/8 再放大”的 trick。
-    private val gaussianBitmap: Bitmap by lazy {
+    // v11.0：高斯模糊按半径缓存——每种半径只算一次（下采样 1/4 后
+    // 3 遍 box blur 再放大回原尺寸），不同半径的笔画各用各的缓存；
+    // 缓存最多留 3 种半径，多的淘汰并 recycle，免得大图一次占几十 MB。
+    private val gaussianCache = LinkedHashMap<Int, Bitmap>()
+    private fun gaussianBitmapFor(radius: Int): Bitmap {
+        gaussianCache[radius]?.let { return it }
         var bmp = Bitmap.createScaledBitmap(
             base, max(1, base.width / 4), max(1, base.height / 4), true
         )
-        repeat(3) { bmp = boxBlur(bmp, 9) }
-        Bitmap.createScaledBitmap(bmp, base.width, base.height, true)
+        repeat(3) { bmp = boxBlur(bmp, radius.coerceIn(4, 32)) }
+        val out = Bitmap.createScaledBitmap(bmp, base.width, base.height, true)
+        gaussianCache[radius] = out
+        while (gaussianCache.size > 3) {
+            val oldest = gaussianCache.entries.first()
+            gaussianCache.remove(oldest.key)
+            oldest.value.recycle()
+        }
+        return out
     }
 
     /** 一遍可分离 box blur：横向 + 纵向各一次滑动窗口均值滤波，O(w*h)。
@@ -135,17 +162,22 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
     private data class StrokeOp(val points: MutableList<PointF>, val color: Int, val widthPx: Float) : Op()
     private data class MosaicOp(
         val points: MutableList<PointF>, val brushPx: Float,
-        val effect: MosaicEffect
+        val effect: MosaicEffect,
+        /** v11.0：这笔落笔时的高斯半径——滑杆后来改了，已画的笔画不变。 */
+        val radiusPx: Int = 12
     ) : Op()
     private data class ArrowOp(val from: PointF, val to: PointF, val color: Int, val widthPx: Float) : Op()
     private data class ShapeOp(
         val kind: ShapeKind, val rect: RectF, val color: Int, val widthPx: Float,
         /** v8.0：直线才有值——起点/当前点原样存（见下面直线 bug 的修法）。 */
         val lineFrom: PointF? = null,
-        val lineTo: PointF? = null
+        val lineTo: PointF? = null,
+        /** v11.0：矩形才有值——落笔时的圆角半径（Bitmap px）。 */
+        val cornerRadiusPx: Float = 0f
     ) : Op()
     private data class TextOp(
-        val text: String, var x: Float, var y: Float, var sizePx: Float, val color: Int
+        /** v11.0：var——实时文字预览要边打字边改它（见 startLiveText）。 */
+        var text: String, var x: Float, var y: Float, var sizePx: Float, val color: Int
     ) : Op()
 
     private val ops = mutableListOf<Op>()
@@ -176,14 +208,40 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
     private fun toBitmapCoords(e: MotionEvent): PointF =
         PointF((e.x - offsetX) / scale, (e.y - offsetY) / scale)
 
-    fun addText(text: String, x: Float, y: Float) {
+    // v11.0：实时文字预览——点画布后立刻在画布上放一个空文字 Op，
+    // 输入框每敲一个字就 updateLiveText 改它、invalidate 重画，
+    // 打的字直接长在画布上，不用等弹窗关了才出现；确定保留，取消删掉。
+    // 旧流程（addText 只在弹窗“确定”后调）就是用户说的 bug：点了
+    // 文字工具什么都加不上，关了弹窗文字才突然冒出来。
+    // （旧的 addText 已删，文字只走 startLiveText/updateLiveText/endLiveText。）
+    private var liveText: TextOp? = null
+
+    fun startLiveText(x: Float, y: Float) {
         val op = TextOp(
-            text, x, y,
+            "", x, y,
             max(24f, base.width * 0.05f),
             strokeColor
         )
         ops.add(op)
+        liveText = op
         lastText = op
+        invalidate()
+    }
+
+    fun updateLiveText(text: String) {
+        liveText?.let {
+            it.text = text
+            invalidate()
+        }
+    }
+
+    fun endLiveText(keep: Boolean) {
+        val op = liveText ?: return
+        liveText = null
+        if (!keep) {
+            ops.remove(op)
+            if (lastText === op) lastText = ops.filterIsInstance<TextOp>().lastOrNull()
+        }
         invalidate()
     }
 
@@ -244,7 +302,13 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
             canvas.drawLine(lineFrom!!.x, lineFrom!!.y, lineTo!!.x, lineTo!!.y, paint)
         } else {
             shapeRect?.let {
-                drawShape(canvas, shapeKind, it, strokeColor, dpToBitmapPx(strokeWidthDp))
+                // v11.0：矩形预览也带当前圆角（和落笔后的 Op 一致）。
+                drawShape(
+                    canvas, shapeKind, it, strokeColor, dpToBitmapPx(strokeWidthDp),
+                    cornerRadiusPx = if (shapeKind == ShapeKind.RECT) {
+                        dpToBitmapPx(rectCornerRadiusDp)
+                    } else 0f
+                )
             }
         }
         canvas.restore()
@@ -269,22 +333,57 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                 canvas.drawPath(path, paint)
             }
             is MosaicOp -> {
-                // 每一点画一个圆形切片，刷子划过的地方就打码；效果看
-                // MosaicOp.effect：像素 = 像素化图，高斯模糊 = 真高斯模糊图。
-                val path = Path()
-                for (p in op.points) {
-                    path.addCircle(p.x, p.y, op.brushPx / 2f, Path.Direction.CW)
+                // v11.0：波浪线的根因——旧版把刷子划过的每个点各画一个圆片
+                //   path.addCircle(p.x, p.y, brushPx / 2f, CW)
+                // 再拼成一条带子裁剪：点是每隔 brushPx/3 才记一个，圆片拼
+                // 出来的带子边缘全是扇贝状的凸起，手指一抖就是一条波浪线
+                // （图二那条绿波浪就是这么来的）。修法：把全部点连成一条
+                // 连续的 Path，用 ROUND 粗线描边再取填充轮廓（getFillPath），
+                // 裁剪成这条光滑的带子再画模糊图——边缘平滑、两头是圆的，
+                // 带子宽度全程均匀。只点一下没拖动时（1 个点）仍用圆片。
+                if (op.points.size < 2) {
+                    val path = Path()
+                    for (p in op.points) {
+                        path.addCircle(p.x, p.y, op.brushPx / 2f, Path.Direction.CW)
+                    }
+                    canvas.save()
+                    canvas.clipPath(path)
+                    when (op.effect) {
+                        MosaicEffect.PIXEL -> canvas.drawBitmap(mosaicBitmap, 0f, 0f, null)
+                        MosaicEffect.GAUSSIAN -> canvas.drawBitmap(
+                            gaussianBitmapFor(op.radiusPx), 0f, 0f, null
+                        )
+                    }
+                    canvas.restore()
+                    return
                 }
+                val stroke = Path().apply {
+                    moveTo(op.points[0].x, op.points[0].y)
+                    for (i in 1 until op.points.size) lineTo(op.points[i].x, op.points[i].y)
+                }
+                val strokePaint = Paint().apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = op.brushPx
+                    strokeCap = Paint.Cap.ROUND
+                    strokeJoin = Paint.Join.ROUND
+                }
+                val band = Path()
+                strokePaint.getFillPath(stroke, band)
                 canvas.save()
-                canvas.clipPath(path)
+                canvas.clipPath(band)
                 when (op.effect) {
                     MosaicEffect.PIXEL -> canvas.drawBitmap(mosaicBitmap, 0f, 0f, null)
-                    MosaicEffect.GAUSSIAN -> canvas.drawBitmap(gaussianBitmap, 0f, 0f, null)
+                    MosaicEffect.GAUSSIAN -> canvas.drawBitmap(
+                        gaussianBitmapFor(op.radiusPx), 0f, 0f, null
+                    )
                 }
                 canvas.restore()
             }
             is ArrowOp -> drawArrow(canvas, op.from, op.to, op.color, op.widthPx)
-            is ShapeOp -> drawShape(canvas, op.kind, op.rect, op.color, op.widthPx, op.lineFrom, op.lineTo)
+            is ShapeOp -> drawShape(
+                canvas, op.kind, op.rect, op.color, op.widthPx,
+                op.lineFrom, op.lineTo, op.cornerRadiusPx
+            )
             is TextOp -> {
                 val paint = Paint().apply {
                     color = op.color
@@ -324,16 +423,23 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
 
     private fun drawShape(
         canvas: Canvas, kind: ShapeKind, rect: RectF, color: Int, widthPx: Float,
-        lineFrom: PointF? = null, lineTo: PointF? = null
+        lineFrom: PointF? = null, lineTo: PointF? = null,
+        /** v11.0：矩形的圆角半径（Bitmap px），0 = 直角。 */
+        cornerRadiusPx: Float = 0f
     ) {
         val paint = Paint().apply {
             this.color = color
             style = Paint.Style.STROKE
             strokeWidth = widthPx
+            // v11.0：直线两头圆角——之前画形状的 paint 没设 strokeCap，
+            // 直线两头是平切的；现在 ROUND，两头和涂鸦、箭头一样圆。
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
             isAntiAlias = true
         }
         when (kind) {
-            ShapeKind.RECT -> canvas.drawRect(rect, paint)
+            // v11.0：矩形按圆角半径画（drawRoundRect，半径 0 就是直角矩形）。
+            ShapeKind.RECT -> canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, paint)
             ShapeKind.CIRCLE -> canvas.drawOval(rect, paint)
             // v8.0：直线的 bug 在这里——旧版画的是
             //   canvas.drawLine(rect.left, rect.top, rect.right, rect.bottom, paint)
@@ -386,7 +492,7 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                     Tool.MOSAIC -> {
                         activeMosaic = MosaicOp(
                             mutableListOf(p), dpToBitmapPx(strokeWidthDp) * 3f,
-                            mosaicEffect
+                            mosaicEffect, gaussianRadius
                         )
                     }
                     Tool.ARROW -> arrowFrom = p
@@ -471,7 +577,15 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                         )
                     }
                 } else if (rect != null && (rect.width() > 8f || rect.height() > 8f)) {
-                    ops.add(ShapeOp(shapeKind, rect, strokeColor, dpToBitmapPx(strokeWidthDp)))
+                    // v11.0：矩形把落笔时的圆角存进 Op（之后滑杆再改也不影响已画的）。
+                    ops.add(
+                        ShapeOp(
+                            shapeKind, rect, strokeColor, dpToBitmapPx(strokeWidthDp),
+                            cornerRadiusPx = if (shapeKind == ShapeKind.RECT) {
+                                dpToBitmapPx(rectCornerRadiusDp)
+                            } else 0f
+                        )
+                    )
                 }
                 shapeStart = null
                 shapeRect = null
