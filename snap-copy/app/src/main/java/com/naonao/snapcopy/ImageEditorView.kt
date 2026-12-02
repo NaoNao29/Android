@@ -19,15 +19,17 @@ import kotlin.math.sin
 
 /**
  * v7.0：裁剪流程里的“编辑”——全屏图片编辑器。
- * 在裁出来的图的可变副本上画：文字 / 马赛克 / 涂鸦 / 箭头 / 形状。
+ * 在裁出来的图的可变副本上画：文字 / 马赛克 / 涂鸦 / 箭头 / 形状 / 高亮。
  * 所有操作都记成 Op 列表（不直接改原图），render() 时把原图 + 全部
  * Op 画到一张新 Bitmap 上交回去；撤销就是删掉最后一个 Op。
  * 坐标一律用 Bitmap 坐标存，画的时候再按显示比例换算，所以 render
  * 出来的图和屏幕上看到的一致。
+ * v12.0：高亮是选框聚光（用户纠正：不是荧光笔）——框内原亮度、
+ * 框外变暗（见 HighlightOp / drawHighlightDim）。
  */
 class ImageEditorView(context: Context, source: Bitmap) : View(context) {
 
-    enum class Tool { TEXT, MOSAIC, DOODLE, ARROW, SHAPE }
+    enum class Tool { TEXT, MOSAIC, DOODLE, ARROW, SHAPE, HIGHLIGHT }
     enum class ShapeKind { RECT, CIRCLE, LINE }
 
     /** v9.0：马赛克效果只剩两种——PIXEL 像素块 / GAUSSIAN 高斯模糊。
@@ -179,6 +181,12 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
         /** v11.0：var——实时文字预览要边打字边改它（见 startLiveText）。 */
         var text: String, var x: Float, var y: Float, var sizePx: Float, val color: Int
     ) : Op()
+    /**
+     * v12.0：高亮框（选框聚光，不是荧光笔）——rect 是 var，框要能
+     * 移动/改大小。亮区 = 全部高亮框的并集，框外全部变暗
+     * （见 drawHighlightDim）。支持多个框。
+     */
+    private data class HighlightOp(var rect: RectF) : Op()
 
     private val ops = mutableListOf<Op>()
 
@@ -199,6 +207,14 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
     private var lineTo: PointF? = null
     private var dragText: TextOp? = null
     private var lastText: TextOp? = null
+    // v12.0：高亮框的拖动状态——0 新建 / 1 移动 / 2 改大小；
+    // 改大小时 highlightDragCorner 是拖的角（0 左上 / 1 右上 /
+    // 2 右下 / 3 左下），对角不动。
+    private var highlightDragOp: HighlightOp? = null
+    private var highlightDragMode = 0
+    private var highlightDragCorner = 0
+    private var highlightDragStart = PointF()
+    private var highlightStartRect = RectF()
 
     private fun density(): Float = resources.displayMetrics.density
 
@@ -267,7 +283,64 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
         val c = Canvas(out)
         c.drawBitmap(base, 0f, 0f, null)
         for (op in ops) drawOp(c, op)
+        // v12.0：高亮的暗层画在全部 Op 之后（最上层）——框外的图和
+        // 标注一起变暗，框内保持原亮度（见 drawHighlightDim）。
+        drawHighlightDim(c)
         return out
+    }
+
+    /**
+     * v12.0：高亮是选框聚光（用户纠正：不是荧光笔）——框内原亮度、
+     * 框外变暗。所有高亮框的并集是亮区，其余全部盖一层 55% 黑
+     * （EVEN_ODD 填充：整图矩形 + 每个框矩形，框内就是洞）；
+     * 框边描一圈细白边，框才看得见。画在全部 Op 之后（最上层），
+     * render() 和 onDraw() 都调它。
+     */
+    private fun drawHighlightDim(canvas: Canvas) {
+        val boxes = ops.filterIsInstance<HighlightOp>().map { it.rect }
+        if (boxes.isEmpty()) return
+        val path = Path().apply {
+            fillType = Path.FillType.EVEN_ODD
+            addRect(0f, 0f, base.width.toFloat(), base.height.toFloat(), Path.Direction.CW)
+            for (r in boxes) addRect(r, Path.Direction.CW)
+        }
+        val dimPaint = Paint().apply {
+            color = 0x8C000000.toInt() // 55% 黑
+            style = Paint.Style.FILL
+            isAntiAlias = true
+        }
+        canvas.drawPath(path, dimPaint)
+        val edgePaint = Paint().apply {
+            color = 0xCCFFFFFF.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = max(2f, dpToBitmapPx(2f))
+            isAntiAlias = true
+        }
+        for (r in boxes) canvas.drawRect(r, edgePaint)
+    }
+
+    /**
+     * v12.0：高亮框的命中检测——角附近（24 Bitmap px 内）是改大小，
+     * 框内是移动，框外是新建。返回 (op, 模式, 角下标)，角下标
+     * 0 左上 / 1 右上 / 2 右下 / 3 左下；框外返回 null。
+     */
+    private fun hitHighlight(p: PointF): Triple<HighlightOp, Int, Int>? {
+        val tol = dpToBitmapPx(24f)
+        for (i in ops.indices.reversed()) {
+            val op = ops[i] as? HighlightOp ?: continue
+            val r = op.rect
+            val corners = arrayOf(
+                PointF(r.left, r.top), PointF(r.right, r.top),
+                PointF(r.right, r.bottom), PointF(r.left, r.bottom)
+            )
+            for (c in corners.indices) {
+                if (hypot(p.x - corners[c].x, p.y - corners[c].y) <= tol) {
+                    return Triple(op, 2, c)
+                }
+            }
+            if (r.contains(p.x, p.y)) return Triple(op, 1, -1)
+        }
+        return null
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -311,6 +384,8 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                 )
             }
         }
+        // v12.0：高亮的暗层画在最上层（框外变暗，框内原亮度）。
+        drawHighlightDim(canvas)
         canvas.restore()
     }
 
@@ -391,6 +466,9 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                     isAntiAlias = true
                 }
                 canvas.drawText(op.text, op.x, op.y, paint)
+            }
+            is HighlightOp -> {
+                // 亮区由 drawHighlightDim 统一画（多框取并集），这里不单画。
             }
         }
     }
@@ -501,6 +579,27 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                         lineFrom = null
                         lineTo = null
                     }
+                    Tool.HIGHLIGHT -> {
+                        // v12.0：高亮是选框——点在已有框的角上是改大小，
+                        // 框内是移动，框外是新建一个框。
+                        val hit = hitHighlight(p)
+                        if (hit != null) {
+                            highlightDragOp = hit.first
+                            highlightDragMode = hit.second
+                            highlightDragCorner = hit.third
+                            highlightDragStart = PointF(p.x, p.y)
+                            highlightStartRect = RectF(hit.first.rect)
+                        } else {
+                            // 新框：先放一个空框进 ops（拖的过程中就能预览，
+                            // 松手太小就删掉；撤销也按 Op 走）。
+                            val op = HighlightOp(RectF(p.x, p.y, p.x, p.y))
+                            ops.add(op)
+                            highlightDragOp = op
+                            highlightDragMode = 0
+                            highlightDragStart = PointF(p.x, p.y)
+                            highlightStartRect = RectF(op.rect)
+                        }
+                    }
                 }
                 return true
             }
@@ -540,6 +639,52 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                         shapeRect = RectF(
                             min(s.x, p.x), min(s.y, p.y), max(s.x, p.x), max(s.y, p.y)
                         )
+                    }
+                    invalidate()
+                    return true
+                }
+                highlightDragOp?.let { op ->
+                    when (highlightDragMode) {
+                        0 -> {
+                            // 新框：起点 ↔ 当前点归一化成矩形。
+                            val s = highlightDragStart
+                            op.rect.set(
+                                min(s.x, p.x), min(s.y, p.y), max(s.x, p.x), max(s.y, p.y)
+                            )
+                        }
+                        1 -> {
+                            // 移动：整个框跟着手指走（不改大小）。
+                            val dx = p.x - highlightDragStart.x
+                            val dy = p.y - highlightDragStart.y
+                            op.rect.set(highlightStartRect)
+                            op.rect.offset(dx, dy)
+                        }
+                        2 -> {
+                            // 改大小：拖的那个角跟手指走，对角不动。
+                            val r = RectF(highlightStartRect)
+                            when (highlightDragCorner) {
+                                0 -> {
+                                    r.left = p.x
+                                    r.top = p.y
+                                }
+                                1 -> {
+                                    r.right = p.x
+                                    r.top = p.y
+                                }
+                                2 -> {
+                                    r.right = p.x
+                                    r.bottom = p.y
+                                }
+                                3 -> {
+                                    r.left = p.x
+                                    r.bottom = p.y
+                                }
+                            }
+                            op.rect.set(
+                                min(r.left, r.right), min(r.top, r.bottom),
+                                max(r.left, r.right), max(r.top, r.bottom)
+                            )
+                        }
                     }
                     invalidate()
                     return true
@@ -591,6 +736,16 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
                 shapeRect = null
                 lineFrom = null
                 lineTo = null
+                highlightDragOp?.let { op ->
+                    // 新框太小（点一下没拖）就删掉，不留一个点大的框。
+                    if (highlightDragMode == 0 &&
+                        op.rect.width() < 8f && op.rect.height() < 8f
+                    ) {
+                        ops.remove(op)
+                    }
+                }
+                highlightDragOp = null
+                highlightDragMode = 0
                 invalidate()
                 return true
             }
