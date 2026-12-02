@@ -1399,7 +1399,7 @@ class SnapAccessibilityService : AccessibilityService() {
     private fun pillButton(
         label: String,
         onClick: () -> Unit,
-        /** v12.1：主按钮（裁剪条的“复制”）用图一的绿底，白字。 */
+        /** v12.2：主按钮（裁剪条的“复制”）用统一蓝底（GlassKit.PRIMARY），白字。 */
         primary: Boolean = false
     ): Button {
         return Button(this).apply {
@@ -1412,7 +1412,7 @@ class SnapAccessibilityService : AccessibilityService() {
             minWidth = 0
             minimumWidth = 0
             // v11.0：玻璃底（圆角 12dp + 淡描边），替代纯色方角。
-            // v12.1：主按钮绿底（GlassKit PRIMARY_GREEN）。
+            // v12.2：主按钮蓝底（GlassKit.PRIMARY，绿已删）。
             background = GlassKit.buttonBackground(
                 this@SnapAccessibilityService, 12, selected = primary
             )
@@ -1973,6 +1973,10 @@ class SnapAccessibilityService : AccessibilityService() {
         pinSelected = false
         pinZoom = 1f
         var pinPad = padIdle
+        // v12.2：单指拖动是否正扩着窗（全屏，见下面 content 触摸监听）——
+        // 捏合开始时要先把拖动提交收回（见 onScaleBegin），两套扩窗不能叠加。
+        // 必须在这里声明（scaleDetector 的 onScaleBegin 在下面引用它）。
+        var dragExpanded = false
         val root = FrameLayout(this)
         val params = overlayParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2221,6 +2225,20 @@ class SnapAccessibilityService : AccessibilityService() {
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    // v12.2：捏合开始时如果单指拖动正扩着窗（全屏），先把拖动
+                    // 提交收回（位置落袋、窗口缩回），再按捏合的 240dp 垫边
+                    // 展开——两套扩窗状态不能叠在一起算（commitPinTransform
+                    // 不算 root 的 translation，叠着算图会跳）。
+                    if (dragExpanded) {
+                        params.x = root.translationX.toInt()
+                            .coerceIn(-(pinContentW - dp(64)), screenWidthPx() - dp(64))
+                        params.y = root.translationY.toInt()
+                            .coerceIn(-(pinContentH - dp(64)), screenHeightPx() - dp(64))
+                        root.translationX = 0f
+                        root.translationY = 0f
+                        dragExpanded = false
+                        layoutPinWindow()
+                    }
                     // 以捏合焦点为轴心缩放，视觉上跟手。
                     content.pivotX = detector.focusX
                     content.pivotY = detector.focusY
@@ -2263,6 +2281,7 @@ class SnapAccessibilityService : AccessibilityService() {
                     downParamsY = params.y
                     downTime = System.currentTimeMillis()
                     moved = false
+                    dragExpanded = false
                     // v12.0：拖动时开硬件层，GPU 变换跟手（见 MOVE）。
                     root.setLayerType(View.LAYER_TYPE_HARDWARE, null)
                     true
@@ -2272,29 +2291,67 @@ class SnapAccessibilityService : AccessibilityService() {
                     val dy = event.rawY - downRawY
                     if (abs(dx) > dp(10) || abs(dy) > dp(10)) moved = true
                     if (moved) {
-                        // v12.1：拖起来“抬起”一下。
-                        pinLift()
-                        // v12.0：拖动中只改 root 的 translation（GPU 变换，
-                        // 不跨进程、不重新布局），松手才一次 updateViewLayout
-                        // 提交位置（和剪贴板拖动条同一个修法；旧版每个 MOVE
-                        // 都调 updateViewLayout，一秒几十次跨进程调用）。
-                        root.translationX = dx
-                        root.translationY = dy
+                        // v12.2：裁剪根因——旧版窗口只比内容大 24dp 垫边，
+                        // 单指拖动只改 root 的 translation，内容一移出窗口边
+                        // 就被裁，松手提交位置才恢复（240dp 垫边只在捏合/
+                        // 角拖时才撑开，单指拖动没份）。修法和剪贴板拖动条
+                        // 一样：第一次真正移动时把窗口扩成全屏透明，
+                        // translation 改成屏坐标，内容随便移都碰不到窗口边；
+                        // 松手再缩回（layoutPinWindow）。抬起缩放随玻璃一起
+                        // 删了（捏合/角拖的 pinLift 还在，那两处窗口对称，
+                        // 轴心就是内容中心，不会移位）。
+                        if (!dragExpanded) {
+                            params.x = 0
+                            params.y = 0
+                            params.width = screenWidthPx()
+                            params.height = screenHeightPx()
+                            try {
+                                windowManager.updateViewLayout(root, params)
+                                dragExpanded = true
+                                root.translationX = downParamsX.toFloat()
+                                root.translationY = downParamsY.toFloat()
+                            } catch (_: Exception) {
+                                // 扩窗失败：回退旧参数，继续用相对平移
+                                // （会裁边，但不丢图）。
+                                params.x = downParamsX
+                                params.y = downParamsY
+                                params.width = pinContentW + pinPad * 2
+                                params.height = pinContentH + pinPad * 2
+                            }
+                        }
+                        if (dragExpanded) {
+                            root.translationX = downParamsX + dx
+                            root.translationY = downParamsY + dy
+                        } else {
+                            root.translationX = dx
+                            root.translationY = dy
+                        }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     root.setLayerType(View.LAYER_TYPE_NONE, null)
-                    // v12.1：松手弹簧落回。
-                    pinSettle()
                     if (moved) {
-                        params.x = (downParamsX + root.translationX).toInt()
-                        params.y = (downParamsY + root.translationY).toInt()
-                        root.translationX = 0f
-                        root.translationY = 0f
-                        try {
-                            windowManager.updateViewLayout(root, params)
-                        } catch (_: Exception) {
+                        if (dragExpanded) {
+                            // translation 现在是屏坐标：直接提交，窗口缩回
+                            // 内容 + 24dp 垫边（layoutPinWindow）。
+                            params.x = root.translationX.toInt()
+                                .coerceIn(-(pinContentW - dp(64)), screenWidthPx() - dp(64))
+                            params.y = root.translationY.toInt()
+                                .coerceIn(-(pinContentH - dp(64)), screenHeightPx() - dp(64))
+                            root.translationX = 0f
+                            root.translationY = 0f
+                            dragExpanded = false
+                            layoutPinWindow()
+                        } else {
+                            params.x = (downParamsX + root.translationX).toInt()
+                            params.y = (downParamsY + root.translationY).toInt()
+                            root.translationX = 0f
+                            root.translationY = 0f
+                            try {
+                                windowManager.updateViewLayout(root, params)
+                            } catch (_: Exception) {
+                            }
                         }
                     }
                     if (!moved && System.currentTimeMillis() - downTime < 200) {
@@ -2318,8 +2375,13 @@ class SnapAccessibilityService : AccessibilityService() {
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     root.setLayerType(View.LAYER_TYPE_NONE, null)
-                    // v12.1：手势被抢走，弹簧落回。
-                    pinSettle()
+                    if (dragExpanded) {
+                        // 手势被抢走：位置不提交，按原位置缩回窗口。
+                        params.x = downParamsX
+                        params.y = downParamsY
+                        dragExpanded = false
+                        layoutPinWindow()
+                    }
                     root.translationX = 0f
                     root.translationY = 0f
                     true
@@ -2860,12 +2922,10 @@ class SnapAccessibilityService : AccessibilityService() {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER
                     setPadding(dp(6), dp(4), dp(6), dp(4))
-                    // v12.0：液态玻璃底（见 GlassKit）+ Depth 20 的 16dp
-                    // 柔和投影（裁剪条在全屏根里，周围有地方落投影）。
+                    // v12.2：玻璃已删——只有磨砂 + 纯色底（见 GlassKit），投影也不要了。
                     background = GlassKit.panelBackground(
                         this@SnapAccessibilityService, 16
                     )
-                    GlassKit.applyDepth(this, this@SnapAccessibilityService)
                 }
                 fun barButton(label: String, primary: Boolean = false, action: () -> Unit) {
                     bar.addView(pillButton(label, action, primary))
@@ -3350,7 +3410,7 @@ class SnapAccessibilityService : AccessibilityService() {
         // 上边两个角 16dp 圆角，像一张底板托着画布。
         val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            // v11.0：液态玻璃底（半透明 + 顶部高光 + 淡描边，上边 16dp 圆角）。
+            // v12.2：玻璃已删——只有纯色底（见 GlassKit），上边 16dp 圆角，投影不要了。
             background = GlassKit.panelBackground(
                 this@SnapAccessibilityService, 16,
                 cornerRadii = floatArrayOf(
@@ -3360,13 +3420,10 @@ class SnapAccessibilityService : AccessibilityService() {
                 )
             )
             setPadding(dp(6), dp(6), dp(6), dp(6))
-            // v12.0：Depth 20——16dp 柔和投影（工具栏在全屏根里，周围
-            // 有地方落投影；小图/剪贴板窗口紧包内容，投影会被窗口边裁掉）。
-            GlassKit.applyDepth(this, this@SnapAccessibilityService)
         }
-        // ---- 第一排：工具 + 撤销 ----
-        // v8.0：两排紧凑布局，全部一次可见，不再横滑。旧版两个
-        // HorizontalScrollView + 默认 48dp 最小高的按钮，工具藏在横滑里。
+        // ---- 第一排：6 个工具（v12.2：撤销挪到第二排最右边，这里只剩
+        // 6 个工具；按钮按权重均分整行宽，不再包 HorizontalScrollView，
+        // 再窄的屏也不用横滑。退出 ✕ 仍是画布右上角固定的浮动 ✕。）
         // shapeRow / textSizeRow / mosaicRow / blurRow / cornerRow 在下面才建，
         // 但工具按钮点一下就要切它们的显隐，所以先声明、后赋值（lateinit）。
         lateinit var shapeRow: LinearLayout
@@ -3377,6 +3434,10 @@ class SnapAccessibilityService : AccessibilityService() {
         val toolRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         val toolButtons = mutableMapOf<ImageEditorView.Tool, Button>()
         // v11.0：两条新滑杆的显隐跟工具走——模糊程度只在“马赛克 +
@@ -3404,6 +3465,11 @@ class SnapAccessibilityService : AccessibilityService() {
                 else mosaicRow.visibility = View.GONE
                 refreshShapeRows()
             }
+            // v12.2：6 个工具按权重均分行宽（不再固定 52dp），窄屏也不溢出、不横滑。
+            btn.layoutParams = LinearLayout.LayoutParams(0, dp(28)).apply {
+                weight = 1f
+                marginEnd = dp(4)
+            }
             toolButtons[tool] = btn
             toolRow.addView(btn)
             return btn
@@ -3417,23 +3483,12 @@ class SnapAccessibilityService : AccessibilityService() {
         // 框外变暗（见 ImageEditorView.Tool.HIGHLIGHT）。
         toolBtn(ImageEditorView.Tool.HIGHLIGHT, "高亮")
         styleToolButton(toolButtons[ImageEditorView.Tool.DOODLE]!!, true)
-        val undoBtn = toolBarButton("撤销") { editorView.undo() }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(4)
-        }
-        toolRow.addView(undoBtn)
-        // v10.0：工具行包一层横向 HorizontalScrollView——用户问能不能
-        // 左右滑动，可以。按钮固定 52dp：7 个工具 + 撤销共 364dp，
-        // 360dp 屏上基本一次摆下，窄屏才需要滑一小下找剩下的。
-        // 退出 ✕ 不再放这行里（v9 的 ✕ 在行尾被顶出屏，就是图三用户
-        // 出不去的原因）；退出改成画布右上角固定的浮动 ✕（见下面），
-        // 不管工具行怎么滑都在。
-        val toolScroll = android.widget.HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(toolRow)
-        }
-        toolbar.addView(toolScroll)
-        // ---- 第二排：颜色 + 粗细（v10.0：完成挪到最底下的固定动作行，
-        // 这里只剩颜色和粗细；粗细按钮 44dp 宽）----
+        // 最后一个工具按钮不留右间距，和下面两排的右缘对齐。
+        (toolButtons[ImageEditorView.Tool.HIGHLIGHT]!!.layoutParams
+            as LinearLayout.LayoutParams).marginEnd = 0
+        toolbar.addView(toolRow)
+        // ---- 第二排：颜色 + 粗细 + 撤销（最右边；v10.0：完成挪到最底下的
+        // 固定动作行，这里只剩颜色和粗细；粗细按钮 44dp 宽）----
         val optRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -3481,6 +3536,16 @@ class SnapAccessibilityService : AccessibilityService() {
             optRow.addView(btn)
         }
         styleToolButton(widthBtns[1], true)
+        // v12.2：撤销放第二排最右边——颜色/粗细之后留一个弹性空位，
+        // 撤销顶到行尾；两排都不再横滑，全部一次摆下。
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
+        }
+        optRow.addView(spacer)
+        val undoBtn = toolBarButton("撤销") { editorView.undo() }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+        }
+        optRow.addView(undoBtn)
         toolbar.addView(optRow)
         // ---- 形状子项（矩形/圆形/直线）：只在形状工具时显示 ----
         shapeRow = LinearLayout(this).apply {
@@ -3560,10 +3625,12 @@ class SnapAccessibilityService : AccessibilityService() {
             mosaicBtns.add(btn)
             mosaicRow.addView(btn)
         }
-        styleToolButton(mosaicBtns[0], true)
+        // v12.2：默认高斯模糊（ImageEditorView.mosaicEffect 默认值也是它），
+        // 强度默认最低 4——用户点名：默认高斯、默认最弱。
+        styleToolButton(mosaicBtns[1], true)
         toolbar.addView(mosaicRow)
         // ---- 模糊程度滑杆：只在“马赛克 + 高斯模糊”时显示 ----
-        // v11.0：高斯模糊的强度可调（半径 4–32，默认 12）；滑一下，
+        // v11.0：高斯模糊的强度可调（半径 4–32）；v12.2：默认 4（最低）。滑一下，
         // 新画的马赛克就按新半径模糊，已经画好的不受影响（半径存在
         // 每个 MosaicOp 里）。像素模式不露这条。
         blurRow = LinearLayout(this).apply {
@@ -3647,7 +3714,7 @@ class SnapAccessibilityService : AccessibilityService() {
         toolbar.addView(cornerRow)
         // ---- 最底下一排：固定动作行（不在横滑里，永远看得见）----
         // v10.0：完成从第二排挪到这里，右对齐、72dp 宽，点一下渲染并回裁剪流程。
-        // v12.1：主按钮改成图一的绿底（GlassKit PRIMARY_GREEN），高 36dp（统一主按钮高）。
+        // v12.2：主按钮统一蓝底（GlassKit.PRIMARY，绿已删），高 36dp（统一主按钮高）。
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -3658,7 +3725,7 @@ class SnapAccessibilityService : AccessibilityService() {
             closeImageEditor()
             onDone(edited)
         }.apply {
-            // v12.1：完成按钮是绿色主按钮（选中态绿底 + 淡描边，10dp 圆角）。
+            // v12.2：完成按钮是蓝色主按钮（选中态蓝底，10dp 圆角）。
             background = GlassKit.buttonBackground(
                 this@SnapAccessibilityService, 10, selected = true
             )
@@ -3674,11 +3741,16 @@ class SnapAccessibilityService : AccessibilityService() {
         // 画布上什么都没有，打字时也看不见字，关了弹窗文字才突然冒出来
         // （而且是落在弹窗关掉那一刻的位置，不是边打边长在点的地方）。
         // 新流程：点画布 → 先在画布上放一个空的 live TextOp →
-        // 弹窗里每敲一个字就 updateLiveText 改它、invalidate 重画，
+        // 输入框里每敲一个字就 updateLiveText 改它、invalidate 重画，
         // 字直接长在点的地方；确定保留，取消/点外面丢掉。
+        // v12.2：输入框从 AlertDialog 改成编辑器窗口内的卡片（见
+        // showTextInputCard）——AlertDialog 是 TYPE_APPLICATION_OVERLAY
+        // 窗口，层级在编辑器的 TYPE_ACCESSIBILITY_OVERLAY 之下，弹窗弹
+        // 出来也被编辑器全屏盖住，看不见也点不到。
         editorView.onRequestText = { x, y ->
             editorView.startLiveText(x, y)
-            showTextInputDialog(
+            showTextInputCard(
+                root,
                 onTextChanged = { editorView.updateLiveText(it) },
                 onOk = { text ->
                     editorView.endLiveText(keep = text.isNotBlank())
@@ -3768,21 +3840,79 @@ class SnapAccessibilityService : AccessibilityService() {
         editorOverlay = null
     }
 
-    /** 文字工具：点画布后弹输入框（TYPE_APPLICATION_OVERLAY 窗口，
-     * 服务里也能弹出并拿到键盘）。
-     * v11.0：输入框每敲一个字就调 onTextChanged（实时改画布上的
-     * live TextOp），确定走 onOk，取消 / 点外面走 onCancel——
-     * endLiveText 是幂等的，两条路都调也不会重复删。 */
-    private fun showTextInputDialog(
+    /**
+     * v12.2：文字输入改成编辑器窗口内的卡片——旧版 showTextInputDialog 是
+     * AlertDialog（TYPE_APPLICATION_OVERLAY 窗口）。Android 的窗口层级里
+     * TYPE_ACCESSIBILITY_OVERLAY（编辑器）盖在 TYPE_APPLICATION_OVERLAY
+     * 之上，所以弹窗其实弹出来了，却被编辑器的全屏根挡在下面：看不见、
+     * 点不到，异常还被 catch (_) 吞掉，一点动静没有。
+     * 修法：输入卡片直接加进编辑器根布局的最上层（最后加的孩子画在最上面，
+     * 层级问题不存在），同时临时去掉窗口的 FLAG_NOT_FOCUSABLE 让 EditText
+     * 能拿焦点、出键盘；关卡片时把 flag 加回去。卡片锚在屏幕上方（不盖
+     * 住画布中间），打字时 live 文字长在点的地方看得见。
+     * 确定走 onOk，取消 / 点遮罩 / 返回键走 onCancel——endLiveText 是幂等
+     * 的，两条路都调也不会重复删。
+     */
+    private fun showTextInputCard(
+        root: FrameLayout,
         onTextChanged: (String) -> Unit,
         onOk: (String) -> Unit,
         onCancel: () -> Unit
     ) {
+        // 编辑器窗口的参数就是 root 的 layoutParams（addView 时传进去那份）。
+        val lp = root.layoutParams as? WindowManager.LayoutParams ?: run {
+            onCancel()
+            return
+        }
+        // 全屏遮罩：半透明黑，点外面 = 取消；卡片盖在它上面。
+        val backdrop = View(this).apply {
+            setBackgroundColor(0x80000000.toInt())
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isClickable = true
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            // 纯色深灰卡（实色不透明；编辑器根是纯黑底，卡要看得出来）。
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xFF2C2C2E.toInt())
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = dp(16).toFloat()
+            }
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.TOP
+                topMargin = dp(96)
+                leftMargin = dp(24)
+                rightMargin = dp(24)
+            }
+            // 卡片自己吞触摸，别漏到遮罩上（点卡片空白处不算取消）。
+            isClickable = true
+        }
+        val title = TextView(this).apply {
+            text = "添加文字"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, dp(8))
+        }
         val edit = android.widget.EditText(this).apply {
             hint = "输入文字"
             textSize = 16f
-            setTextColor(Color.BLACK)
+            setTextColor(Color.WHITE)
             setHintTextColor(0xFF8E8E93.toInt())
+            // 输入框描一圈 40% 白的圆角边（卡是深色，默认下划线看不见）。
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0x00000000)
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), 0x66FFFFFF.toInt())
+            }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             addTextChangedListener(object : android.text.TextWatcher {
                 override fun beforeTextChanged(
                     s: CharSequence?, start: Int, count: Int, after: Int
@@ -3795,22 +3925,74 @@ class SnapAccessibilityService : AccessibilityService() {
                 override fun afterTextChanged(s: android.text.Editable?) {}
             })
         }
-        val dialog = android.app.AlertDialog.Builder(this)
-            .setTitle("添加文字")
-            .setView(edit)
-            .setPositiveButton("确定") { _, _ -> onOk(edit.text.toString()) }
-            .setNegativeButton("取消") { _, _ -> onCancel() }
-            .create()
-        dialog.setOnCancelListener { onCancel() }
-        dialog.window?.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(12), 0, 0)
+        }
+        var dismissed = false
+        fun dismiss(ok: Boolean) {
+            if (dismissed) return
+            dismissed = true
+            // 先收键盘（要在摘 view 之前，token 还在），再摘遮罩 + 卡片，
+            // 最后把 NOT_FOCUSABLE 加回去，编辑器回到不抢焦点的状态。
+            try {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE)
+                    as android.view.inputmethod.InputMethodManager
+                imm.hideSoftInputFromWindow(edit.windowToken, 0)
+            } catch (_: Exception) {
+            }
+            root.removeView(backdrop)
+            root.removeView(card)
+            lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            try {
+                windowManager.updateViewLayout(root, lp)
+            } catch (_: Exception) {
+            }
+            if (ok) onOk(edit.text.toString()) else onCancel()
+        }
+        val cancelBtn = smallButton("取消") { dismiss(false) }
+        val okBtn = smallButton("确定") { dismiss(true) }.apply {
+            background = GlassKit.buttonBackground(
+                this@SnapAccessibilityService, 16, selected = true
+            )
+        }
+        btnRow.addView(cancelBtn)
+        btnRow.addView(okBtn)
+        card.addView(title)
+        card.addView(edit)
+        card.addView(btnRow)
+        backdrop.setOnClickListener { dismiss(false) }
+        edit.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == android.view.KeyEvent.KEYCODE_BACK &&
+                event.action == android.view.KeyEvent.ACTION_UP
+            ) {
+                dismiss(false)
+                true
+            } else false
+        }
+        // 挂上去（遮罩先、卡片后，卡片在最上层）+ 让窗口可聚焦、出键盘。
+        root.addView(backdrop)
+        root.addView(card)
+        lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
         try {
-            dialog.show()
-            edit.requestFocus()
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE)
-                as android.view.inputmethod.InputMethodManager
-            imm.showSoftInput(edit, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            windowManager.updateViewLayout(root, lp)
         } catch (_: Exception) {
         }
+        // 焦点要等窗口真正拿到焦点之后再要，晚 150ms 再拉键盘。
+        edit.postDelayed({
+            if (!dismissed) {
+                try {
+                    edit.requestFocus()
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE)
+                        as android.view.inputmethod.InputMethodManager
+                    imm.showSoftInput(
+                        edit, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }, 150)
     }
 
     // ---------- 剪贴板 overlay（v3.0 item 4：可拖可改大小，仍是 service overlay） ----------
@@ -3943,6 +4125,13 @@ class SnapAccessibilityService : AccessibilityService() {
             var barDownY = 0f
             var barStartX = 0
             var barStartY = 0
+            // v12.2：拖动扩窗用的状态（见拖动条 MOVE）——基准尺寸、窗口是否已扩成全屏。
+            var dragPanelW = 0
+            var dragPanelH = 0
+            var dragExpanded = false
+            // v12.2：四角手柄列表——拖动扩窗时要先藏起来（见拖动条 MOVE），
+            // 不然它们会跟着 wrapper 跑到屏幕四角。
+            val cornerHandles = mutableListOf<View>()
             dragBar.setOnTouchListener { _, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -3950,13 +4139,14 @@ class SnapAccessibilityService : AccessibilityService() {
                         barDownY = event.rawY
                         barStartX = params.x
                         barStartY = params.y
+                        // v12.2：拖动中窗口扩成全屏（见 MOVE）才不裁剪；
+                        // 这里先只记基准尺寸，扩不扩由 MOVE 里第一次真正
+                        // 移动时决定（点一下拖动条不算拖动，不扩窗口）。
+                        dragPanelW = params.width
+                        dragPanelH = params.height
+                        dragExpanded = false
                         // v12.0：拖动时开硬件层，GPU 变换跟手（见 MOVE）。
                         wrapper.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                        // v12.1：拖动“抬起”——面板放大 1.02 + 描边/高光更亮一档；
-                        // 松手弹簧落回（见 UP）。
-                        wrapper.animate().cancel()
-                        wrapper.animate().scaleX(1.02f).scaleY(1.02f).setDuration(150).start()
-                        panel.setLifted(true)
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
@@ -3966,35 +4156,93 @@ class SnapAccessibilityService : AccessibilityService() {
                         // 中只改 wrapper 的 translationX/Y（GPU 变换，
                         // 不跨进程、不重新布局），松手才一次 updateViewLayout
                         // 提交最终位置。
+                        // v12.2：裁剪根因——旧版窗口紧包面板，translation
+                        // 一移内容就出窗口边、被裁掉，松手提交位置才恢复
+                        // （1.02 抬起缩放也一样，内容比窗口大一圈就裁边）。
+                        // 修法：第一次真正移动时把窗口扩成全屏透明（一次
+                        // updateViewLayout），translation 改成屏坐标，内容
+                        // 在屏上随便移都碰不到窗口边；松手再缩回面板尺寸提交。
+                        // 抬起缩放随玻璃一起删了（拖动只剩平移，不用再算轴心）。
                         val dx = (event.rawX - barDownX).coerceIn(
                             (-barStartX).toFloat(),
-                            (max(0, screenW - params.width) - barStartX).toFloat()
+                            (max(0, screenW - dragPanelW) - barStartX).toFloat()
                         )
                         val dy = (event.rawY - barDownY).coerceIn(
                             (-barStartY).toFloat(),
-                            (max(0, screenH - params.height) - barStartY).toFloat()
+                            (max(0, screenH - dragPanelH) - barStartY).toFloat()
                         )
-                        wrapper.translationX = dx
-                        wrapper.translationY = dy
+                        if (!dragExpanded && (dx != 0f || dy != 0f)) {
+                            // 拖动条是 MATCH_PARENT：窗口一扩它就拉满屏宽，
+                            // 中间的抓手会跳到屏幕中央——先把条宽锁成面板宽。
+                            dragBar.layoutParams = FrameLayout.LayoutParams(
+                                dragPanelW, dp(24)
+                            ).apply { gravity = Gravity.TOP or Gravity.START }
+                            // 四角手柄挂在 wrapper 的四角上，窗口扩了它们
+                            // 会跳到屏幕四角——拖动时藏起来，松手再恢复。
+                            cornerHandles.forEach { it.visibility = View.GONE }
+                            params.x = 0
+                            params.y = 0
+                            params.width = screenW
+                            params.height = screenH
+                            try {
+                                windowManager.updateViewLayout(wrapper, params)
+                                dragExpanded = true
+                                wrapper.translationX = barStartX.toFloat()
+                                wrapper.translationY = barStartY.toFloat()
+                            } catch (_: Exception) {
+                                // 扩窗失败：条宽/手柄/窗口参数都回退，
+                                // 继续用相对平移（会裁边，但不丢面板）。
+                                dragBar.layoutParams = FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT, dp(24)
+                                ).apply { gravity = Gravity.TOP }
+                                cornerHandles.forEach { it.visibility = View.VISIBLE }
+                                params.x = barStartX
+                                params.y = barStartY
+                                params.width = dragPanelW
+                                params.height = dragPanelH
+                            }
+                        }
+                        if (dragExpanded) {
+                            wrapper.translationX = barStartX + dx
+                            wrapper.translationY = barStartY + dy
+                        } else {
+                            wrapper.translationX = dx
+                            wrapper.translationY = dy
+                        }
                         true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        params.x = (barStartX + wrapper.translationX).toInt()
-                            .coerceIn(0, max(0, screenW - params.width))
-                        params.y = (barStartY + wrapper.translationY).toInt()
-                            .coerceIn(0, max(0, screenH - params.height))
-                        wrapper.translationX = 0f
-                        wrapper.translationY = 0f
+                        if (dragExpanded) {
+                            // translation 现在是屏坐标：直接提交，窗口缩回面板尺寸。
+                            params.x = wrapper.translationX.toInt()
+                                .coerceIn(0, max(0, screenW - dragPanelW))
+                            params.y = wrapper.translationY.toInt()
+                                .coerceIn(0, max(0, screenH - dragPanelH))
+                            params.width = dragPanelW
+                            params.height = dragPanelH
+                            wrapper.translationX = 0f
+                            wrapper.translationY = 0f
+                            // 条宽和角手柄恢复。
+                            dragBar.layoutParams = FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, dp(24)
+                            ).apply { gravity = Gravity.TOP }
+                            cornerHandles.forEach { it.visibility = View.VISIBLE }
+                            dragExpanded = false
+                        } else {
+                            params.x = (barStartX + wrapper.translationX).toInt()
+                                .coerceIn(0, max(0, screenW - params.width))
+                            params.y = (barStartY + wrapper.translationY).toInt()
+                                .coerceIn(0, max(0, screenH - params.height))
+                            wrapper.translationX = 0f
+                            wrapper.translationY = 0f
+                        }
                         wrapper.setLayerType(View.LAYER_TYPE_NONE, null)
                         try {
                             windowManager.updateViewLayout(wrapper, params)
                         } catch (_: Exception) {
                         }
                         persistRect()
-                        // v12.1：松手弹簧落回 + 亮边收回 + 位置变了，重拍磨砂。
-                        wrapper.animate().scaleX(1f).scaleY(1f).setDuration(220)
-                            .setInterpolator(OvershootInterpolator(1.4f)).start()
-                        panel.setLifted(false)
+                        // v12.2：位置变了，重拍磨砂（抬起缩放和亮边都已删）。
                         refreshClipboardFrost()
                         true
                     }
@@ -4039,8 +4287,6 @@ class SnapAccessibilityService : AccessibilityService() {
                             startH = params.height
                             startX = params.x
                             startY = params.y
-                            // v12.1：改大小时也“抬起”（亮边更亮一档）。
-                            panel.setLifted(true)
                             true
                         }
                         MotionEvent.ACTION_MOVE -> {
@@ -4116,8 +4362,7 @@ class SnapAccessibilityService : AccessibilityService() {
                         }
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                             persistRect()
-                            // v12.1：亮边收回 + 大小变了，重拍磨砂。
-                            panel.setLifted(false)
+                            // v12.2：大小变了，重拍磨砂（亮边已删）。
                             refreshClipboardFrost()
                             if (rebasedThisDrag) {
                                 // 基准变了，卡片里的图高还是按旧基准算的，
@@ -4132,6 +4377,7 @@ class SnapAccessibilityService : AccessibilityService() {
                     }
                 }
                 wrapper.addView(handle)
+                cornerHandles.add(handle)
             }
             addCornerHandle(Gravity.TOP or Gravity.START, adjustLeft = true, adjustTop = true)
             addCornerHandle(Gravity.TOP or Gravity.END, adjustLeft = false, adjustTop = true)
@@ -4266,14 +4512,11 @@ class SnapAccessibilityService : AccessibilityService() {
             }
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                // v12.0：液态玻璃底（60% 透 + 顶部高光 45% + 描边 35%，24dp 圆角；
-                // 见 GlassKit）+ Depth 20 的 16dp 柔和投影（卡片在全屏根里，
-                // 周围有地方落投影）。
+                // v12.2：玻璃已删——只有磨砂 + 纯色底（见 GlassKit），24dp 圆角，投影不要了。
                 background = GlassKit.panelBackground(
                     this@SnapAccessibilityService, 24
                 )
                 setPadding(dp(16), dp(16), dp(16), dp(16))
-                GlassKit.applyDepth(this, this@SnapAccessibilityService)
             }
             val title = TextView(this).apply {
                 text = "识别结果"
