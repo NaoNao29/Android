@@ -1,68 +1,126 @@
 package com.naonao.snapcopy
 
 import android.content.Context
-import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
-import kotlin.math.roundToInt
+import android.view.View
+import android.view.WindowManager
 
 /**
- * v11.0：液态玻璃（iOS 27 风格，Android overlay 能做到的近似版），
- * 只用在 App 外的悬浮层（悬浮球除外，它是手绘的；App 内设置页不用）。
+ * v12.0：按用户发的 Figma Glass 参数重做（图二/图三，她 2026-11-28
+ * 发的同一套参数，微信插件那时也用过）：
+ *   Refraction（折射）31 —— 边缘轻微扭曲：真折射 overlay 做不到
+ *     （拿不到底下画面的像素），用一圈更亮、稍宽（2px、15% 白、
+ *     往里收 1px）的内描边近似“边缘弯了一下”的亮边。
+ *   Depth（深度）20 —— 立体厚度：面板 elevation 16dp 柔和投影
+ *     （applyDepth；只在窗口有富余空间的面板上生效，见下）。
+ *   Dispersion（色散）0 —— 避免彩虹色：高光只用白色，不带任何彩色。
+ *   Frost（磨砂）100 —— 毛玻璃核心：面板底色大幅透亮（v11 是
+ *     0xD8 = 84% 不透明，这版 0x99 = 60%），再叠加系统级背后模糊
+ *     blurBehindRadius 28（applyBehindBlur，API 31+，ColorOS 未必
+ *     认账——best-effort，见 applyBehindBlur 的注释）。
+ *   Light（光强）45 —— 边缘高光亮度：顶部高光 45% 白、描边 35% 白。
  *
- * 先说清楚上限：真正的 iOS 27 液态玻璃是实时折射底下画面的——
- * Android overlay 窗口拿不到底下画面的实时像素（除非不停截屏，
- * 又卡又耗电），所以这里做的是同一套玻璃语言的近似：磨砂半透明
- * + 顶部柔和高光 + 1px 淡描边 + 大圆角 + 弹簧动画。视觉上是液态
- * 玻璃，但不是真折射，不要对外声称是。
+ * 诚实上限：overlay 窗口拿不到底下画面的实时像素，真折射/真磨砂
+ * 做不到；blurBehind 是 Android 唯一的系统级背后模糊（ColorOS
+ * 可能忽略，忽略时退回半透明 + 高光的近似，不报错、不自己截屏
+ * 造假模糊）。小图/剪贴板窗口是紧包内容的，elevation 投影会被
+ * 窗口边裁掉，所以 Depth 只给 OCR 卡片、编辑器工具栏、裁剪条
+ * （都在全屏根里，周围有地方落投影）。
  */
 object GlassKit {
+    /** Frost 100 的系统级背后模糊半径（px；28px 在 3 倍屏上约 9dp，
+     * 系统自己还会再柔化）。 */
+    const val BLUR_BEHIND_RADIUS = 28
 
-    private fun dp(context: Context, value: Int): Int =
-        (value * context.resources.displayMetrics.density).roundToInt()
+    /** 面板底色：60% 不透明深灰（v11：0xD8 = 84%，底下几乎透不过来）。 */
+    private val FILL = 0x991F1F22.toInt()
+    /** 描边：35% 白（Light 45；v11：25%）。 */
+    private val STROKE = 0x59FFFFFF.toInt()
+    /** 顶部高光：45% 白渐变到透明（Light 45；v11：18%）。 */
+    private val TOP_HIGHLIGHT = 0x73FFFFFF.toInt()
+    /** 折射近似：2px 内描边 15% 白（Refraction 31；Dispersion 0，只用白）。 */
+    private val RIM = 0x26FFFFFF.toInt()
 
-    /**
-     * 玻璃面板底：半透明深色填充 + 1px 淡描边 + 顶部柔和高光渐变
-     * （上亮下暗，像光从上面照下来）。cornerRadii 为 null 时用统一圆角
-     * radiusDp；传了就按数组来（比如编辑器工具栏只要上面两个角圆）。
-     */
+    /** 液态玻璃面板底：半透明底 + 描边 + 顶部高光 + 折射亮边。 */
     fun panelBackground(
         context: Context,
         radiusDp: Int,
-        cornerRadii: FloatArray? = null,
-        fillColor: Int = 0xD81F1F22.toInt()
-    ): Drawable {
+        cornerRadii: FloatArray? = null
+    ): LayerDrawable {
         val r = dp(context, radiusDp).toFloat()
         val radii = cornerRadii ?: floatArrayOf(r, r, r, r, r, r, r, r)
         val fill = GradientDrawable().apply {
-            setColor(fillColor.toInt())
-            // 注意：这里不能写 cornerRadii = radii——参数就叫 cornerRadii，
-            // Kotlin 会先解析成参数（val），报“val 不能重赋值”；用显式 setter。
-            setCornerRadii(radii)
-            setStroke(dp(context, 1), 0x40FFFFFF.toInt())
-        }
-        // 顶部高光：白 18% → 透明，整块渐变铺满（圆角和填充同一套，
-        // 角上不会露白边），视觉上就是顶边亮、越往下越暗。
-        val highlight = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(0x2EFFFFFF.toInt(), 0x00FFFFFF)
-        ).apply {
+            setColor(FILL)
+            shape = GradientDrawable.RECTANGLE
             setCornerRadii(radii)
         }
-        return LayerDrawable(arrayOf(fill, highlight))
+        val stroke = GradientDrawable().apply {
+            setColor(0x00000000)
+            shape = GradientDrawable.RECTANGLE
+            setCornerRadii(radii)
+            setStroke(dp(context, 1), STROKE)
+        }
+        val highlight = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setCornerRadii(radii)
+            orientation = GradientDrawable.Orientation.TOP_BOTTOM
+            colors = intArrayOf(TOP_HIGHLIGHT, 0x00FFFFFF)
+        }
+        val rim = GradientDrawable().apply {
+            setColor(0x00000000)
+            shape = GradientDrawable.RECTANGLE
+            setCornerRadii(radii)
+            setStroke(dp(context, 2), RIM)
+        }
+        return LayerDrawable(arrayOf(fill, stroke, highlight, rim)).apply {
+            // 折射亮边往里收 1px，亮边更贴合面板边缘。
+            setLayerInset(3, dp(context, 1), dp(context, 1), dp(context, 1), dp(context, 1))
+        }
     }
 
-    /** 玻璃按钮底：半透明填充 + 淡描边；selected 时变蓝色（选中态）。 */
+    /** 玻璃按钮底：选中蓝底 / 未选 60% 不透明灰（v11：84% 不透明灰）。 */
     fun buttonBackground(
         context: Context,
         radiusDp: Int,
-        selected: Boolean = false,
-        fillColor: Int = 0xFF3A3A3C.toInt()
-    ): Drawable {
+        selected: Boolean = false
+    ): GradientDrawable {
         return GradientDrawable().apply {
-            setColor(if (selected) 0xFF0A84FF.toInt() else fillColor.toInt())
+            setColor(if (selected) 0xFF0A84FF.toInt() else 0x993A3A3C.toInt())
+            shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(context, radiusDp).toFloat()
-            setStroke(dp(context, 1), 0x33FFFFFF.toInt())
+            setStroke(dp(context, 1), 0x40FFFFFF.toInt())
         }
     }
+
+    /**
+     * v12.0：Frost 100 的真模糊——Android 12+ 的系统级背后模糊
+     * （blurBehindRadius + FLAG_BLUR_BEHIND）。ColorOS 未必认账
+     * （系统厂商可以忽略 blurBehind），认不认账都不报错；不认账时
+     * 退回半透明 + 高光的近似。绝不自己截屏造假模糊。
+     * 在 overlayParams / fullScreenOverlayParams 里统一调，所有
+     * overlay 窗口（球、小图、裁剪条、剪贴板、OCR、编辑器、钉住）
+     * 都带上。
+     */
+    fun applyBehindBlur(params: WindowManager.LayoutParams) {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) return
+        try {
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+            params.blurBehindRadius = BLUR_BEHIND_RADIUS
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * v12.0：Depth 20——立体厚度，面板 16dp 柔和投影。只在窗口有
+     * 富余空间的面板上调（OCR 卡、编辑器工具栏、裁剪条都在全屏根里，
+     * 周围有地方落投影；小图/剪贴板窗口紧包内容，投影会被窗口边裁掉，
+     * 那两处不调）。背景是 LayerDrawable，第一层圆角矩形提供 outline。
+     */
+    fun applyDepth(view: View, context: Context) {
+        view.elevation = dp(context, 16).toFloat()
+    }
+
+    private fun dp(context: Context, value: Int): Int =
+        (value * context.resources.displayMetrics.density).toInt()
 }
