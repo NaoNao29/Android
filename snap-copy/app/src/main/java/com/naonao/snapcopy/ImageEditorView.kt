@@ -86,7 +86,7 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
         var bmp = Bitmap.createScaledBitmap(
             base, max(1, base.width / 4), max(1, base.height / 4), true
         )
-        repeat(3) { bmp = boxBlur(bmp, radius.coerceIn(4, 32)) }
+        repeat(3) { bmp = PanelBlur.boxBlur(bmp, radius.coerceIn(4, 32)) }
         val out = Bitmap.createScaledBitmap(bmp, base.width, base.height, true)
         gaussianCache[radius] = out
         while (gaussianCache.size > 3) {
@@ -97,68 +97,8 @@ class ImageEditorView(context: Context, source: Bitmap) : View(context) {
         return out
     }
 
-    /** 一遍可分离 box blur：横向 + 纵向各一次滑动窗口均值滤波，O(w*h)。
-     * 边缘用夹取复制（clamp），四个通道分别求和再除。 */
-    private fun boxBlur(src: Bitmap, radius: Int): Bitmap {
-        val w = src.width
-        val h = src.height
-        val pixels = IntArray(w * h)
-        src.getPixels(pixels, 0, w, 0, 0, w, h)
-        val tmp = IntArray(w * h)
-        val div = radius * 2 + 1
-        // 横向：每行滑动窗口
-        for (y in 0 until h) {
-            val row = y * w
-            var aSum = 0
-            var rSum = 0
-            var gSum = 0
-            var bSum = 0
-            for (i in -radius..radius) {
-                val c = pixels[row + i.coerceIn(0, w - 1)]
-                aSum += c ushr 24
-                rSum += (c shr 16) and 0xFF
-                gSum += (c shr 8) and 0xFF
-                bSum += c and 0xFF
-            }
-            for (x in 0 until w) {
-                tmp[row + x] = ((aSum / div) shl 24) or ((rSum / div) shl 16) or
-                    ((gSum / div) shl 8) or (bSum / div)
-                val remove = pixels[row + (x - radius).coerceIn(0, w - 1)]
-                val add = pixels[row + (x + radius + 1).coerceIn(0, w - 1)]
-                aSum += (add ushr 24) - (remove ushr 24)
-                rSum += ((add shr 16) and 0xFF) - ((remove shr 16) and 0xFF)
-                gSum += ((add shr 8) and 0xFF) - ((remove shr 8) and 0xFF)
-                bSum += (add and 0xFF) - (remove and 0xFF)
-            }
-        }
-        // 纵向：每列滑动窗口
-        for (x in 0 until w) {
-            var aSum = 0
-            var rSum = 0
-            var gSum = 0
-            var bSum = 0
-            for (i in -radius..radius) {
-                val c = tmp[i.coerceIn(0, h - 1) * w + x]
-                aSum += c ushr 24
-                rSum += (c shr 16) and 0xFF
-                gSum += (c shr 8) and 0xFF
-                bSum += c and 0xFF
-            }
-            for (y in 0 until h) {
-                pixels[y * w + x] = ((aSum / div) shl 24) or ((rSum / div) shl 16) or
-                    ((gSum / div) shl 8) or (bSum / div)
-                val remove = tmp[(y - radius).coerceIn(0, h - 1) * w + x]
-                val add = tmp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
-                aSum += (add ushr 24) - (remove ushr 24)
-                rSum += ((add shr 16) and 0xFF) - ((remove shr 16) and 0xFF)
-                gSum += ((add shr 8) and 0xFF) - ((remove shr 8) and 0xFF)
-                bSum += (add and 0xFF) - (remove and 0xFF)
-            }
-        }
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        out.setPixels(pixels, 0, w, 0, 0, w, h)
-        return out
-    }
+    // v12.1：boxBlur 搬到 PanelBlur 里了（磨砂和马赛克共用一份，不再各写一份），
+    // 这里只调 PanelBlur.boxBlur（见上面 gaussianBitmapFor）。
 
     private sealed class Op
     private data class StrokeOp(val points: MutableList<PointF>, val color: Int, val widthPx: Float) : Op()
