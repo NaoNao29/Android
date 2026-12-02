@@ -175,11 +175,8 @@ class ClipboardPanelView(
 
     init {
         orientation = VERTICAL
-        background = GradientDrawable().apply {
-            setColor(0xD91E1E1E.toInt()) // #1E1E1E，85% 不透明
-            cornerRadius = dp(24).toFloat()
-            setStroke(dp(1), 0x1FFFFFFF.toInt())
-        }
+        // v11.0：液态玻璃底（半透明 + 顶部高光 + 淡描边，24dp 圆角）。
+        background = GlassKit.panelBackground(context, 24)
         setPadding(dp(16), dp(12), dp(16), dp(12))
 
         // 顶栏：标题 + 搜索开关 + 关闭（v6.0：三个按钮的点按区加到 48dp，
