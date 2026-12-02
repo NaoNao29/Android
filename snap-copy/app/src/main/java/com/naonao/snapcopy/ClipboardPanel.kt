@@ -73,11 +73,11 @@ class ClipboardPanelView(
     private var refreshGen = 0
 
     /**
-     * v12.1：快照磨砂底 + 拖动“抬起”态。
-     * setFrostBackground：有磨砂图就用磨砂 + 玻璃层，没有就回退纯玻璃底；
+     * v12.1：快照磨砂底。
+     * setFrostBackground：有磨砂图就用磨砂 + 纯色底，没有就回退纯底；
      * refresh() 只重建卡片，不碰 background，磨砂不会被刷新刷掉。
-     * setLifted：拖动中描边/高光更亮一档（GlassKit lifted），看着像浮起来了；
-     * 磨砂有就带着磨砂一起换，没磨砂就换纯玻璃底——磨砂不会丢。
+     * v12.2：玻璃“抬起”态已删（setLifted 删除）——高光/描边都不要了，
+     * 拖动只剩平移，背景不再换。
      */
     private var currentFrost: Bitmap? = null
     fun setFrostBackground(frost: Bitmap?) {
@@ -86,14 +86,6 @@ class ClipboardPanelView(
             GlassKit.panelBackgroundWithFrost(context, 24, frost)
         } else {
             GlassKit.panelBackground(context, 24)
-        }
-    }
-    fun setLifted(lifted: Boolean) {
-        val frost = currentFrost
-        background = if (frost != null) {
-            GlassKit.panelBackgroundWithFrost(context, 24, frost, lifted = lifted)
-        } else {
-            GlassKit.panelBackground(context, 24, lifted = lifted)
         }
     }
 
@@ -285,7 +277,7 @@ class ClipboardPanelView(
                     setColor(
                         when {
                             !enabled -> 0x0FFFFFFF.toInt()
-                            target != null && tab == target -> GlassKit.PRIMARY_GREEN
+                            target != null && tab == target -> GlassKit.PRIMARY
                             else -> 0x1FFFFFFF.toInt()
                         }
                     )
